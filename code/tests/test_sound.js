@@ -1,0 +1,20 @@
+// Sounds: decision logic (pure functions) — no browser.
+const S = require("../code/js/sound.js");
+let ok = 0, ko = 0; const t = (n, c, d) => { if (c) ok++; else { ko++; console.log("KO " + n + (d !== undefined ? " -> " + JSON.stringify(d) : "")); } };
+t("stop: silence", S.decide("pedaling", 90, 0) === "silence" && S.decide("silence", 0, 1) === "silence");
+t("pedaling at 85 rpm: pedaling", S.decide("silence", 85, 25) === "pedaling");
+t("freewheel: zero cadence but speed", S.decide("pedaling", 0, 25) === "freewheel");
+t("hysteresis: 12 rpm stays in pedaling, but not when coming from silence", S.decide("pedaling", 12, 20) === "pedaling" && S.decide("freewheel", 12, 20) === "freewheel");
+t("hysteresis: below 8 rpm we go to freewheel", S.decide("pedaling", 6, 20) === "freewheel");
+t("pedaling rate: 85 rpm = 1", Math.abs(S.ratePedaling(85) - 1) < 1e-9);
+t("pedaling rate bounded 0.7 to 1.4", S.ratePedaling(20) === 0.7 && S.ratePedaling(200) === 1.4);
+t("pedaling loop: 12 turns = 8.4706 s", Math.abs((S.PEDALING.end - S.PEDALING.begin) - 12 * 60 / 85) < 1e-9 && S.PEDALING.end < 9.75);
+t("file speed: 25 km/h at the start, decreasing", Math.abs(S.speedFile(0) - 25) < 1e-9 && S.speedFile(5) < S.speedFile(2) && S.speedFile(9) < 12);
+let mono = true; for (let a = 0; a < 9.5; a += .1) if (S.speedFile(a + .1) > S.speedFile(a) + 1e-9) mono = false; t("file speed strictly decreasing", mono);
+t("position for 25 km/h and above: start", S.positionForSpeed(25) === 0 && S.positionForSpeed(40) === 0);
+const p = S.positionForSpeed(18); t("position for 18 km/h: file speed ≈ 18", Math.abs(S.speedFile(p) - 18) < 0.05, [p, S.speedFile(p)]);
+t("position for very low speed: inside the loop", S.positionForSpeed(3) >= S.FREEWHEEL.beginLoop - 1 && S.positionForSpeed(3) < S.FREEWHEEL.endLoop);
+t("freewheel rate: speed = file speed → 1", Math.abs(S.rateFreewheel(18, p) - 1) < 0.01);
+t("freewheel rate bounded 0.5 to 2", S.rateFreewheel(2, 0) === 0.5 && S.rateFreewheel(80, 9) === 2);
+t("speed gain: soft at low speed, 1 from 15 km/h", S.gainSpeed(3) === 0.35 && S.gainSpeed(30) === 1);
+console.log(`${ok} OK, ${ko} KO`);

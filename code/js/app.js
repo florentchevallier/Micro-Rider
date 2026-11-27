@@ -1,721 +1,769 @@
 "use strict";
 /* =====================================================================
-   APPLICATION : relie les entrées (Bluetooth ou curseurs de simulation), le noyau (physique, séance)
-   et le mode d'affichage choisi. Le calcul tourne dans un "tick" cadencé par un Worker (non ralenti
-   quand la fenêtre est masquée) ; le dessin suit requestAnimationFrame.
+   APPLICATION: connects the inputs (Bluetooth or simulation sliders), the core (physics, workout)
+   and the chosen display mode. The computation runs in a "tick" driven by a Worker (not slowed down
+   when the window is hidden); drawing follows requestAnimationFrame.
    ===================================================================== */
 (function () {
 const $ = (id) => document.getElementById(id);
 const memo = {
-  lire(k, d) { try { const v = localStorage.getItem("micro-rider." + k); return v === null ? d : v; } catch (e) { return d; } },
-  ecrire(k, v) { try { localStorage.setItem("micro-rider." + k, v); } catch (e) { /* stockage indisponible : sans conséquence */ } }
+  read(k, d) { try { const v = localStorage.getItem("micro-rider." + k); return v === null ? d : v; } catch (e) { return d; } },
+  write(k, v) { try { localStorage.setItem("micro-rider." + k, v); } catch (e) { /* storage unavailable: harmless */ } }
 };
+// ---- One-time import of the data saved by the versions before the English rename (r34).
+// Old entries are copied under their new names (and their old keys/values translated); the old entries are never deleted.
+(function importLegacyStorage() {
+  const KEYS = {"seance": "workout", "touche": "key", "borne": "cabinet", "ouverte": "open", "reglages": "settings", "cyclistes": "cyclists", "voiture": "car", "defilement": "scrolling", "monde": "world", "vue": "view", "commandes": "controls", "diapo": "slide", "veille": "idle", "vol": "volume", "muet": "mute", "journal": "logbook", "jeu": "game", "bataille": "battleship", "sortie": "ride", "dossier": "folder", "seances": "workouts", "moins": "minus", "haut": "up", "bas": "down", "gauche": "left", "droite": "right"}, VALUES = {"garcon": "boy", "femme": "woman", "deux": "both", "jamais": "never", "jeu": "game", "asphalte": "asphalt", "paves": "cobbles"}, JSONKEYS = {"nom": "name", "branche": "branch", "chemins": "paths", "seance": "workout", "historique": "history"};
+  const rename = (s, t) => String(s).replace(/[A-Za-z0-9_$]+/g, (w) => (Object.prototype.hasOwnProperty.call(t, w) ? t[w] : w));
+  const fixJson = (o) => Array.isArray(o) ? o.map(fixJson)
+    : (o && typeof o === "object") ? Object.fromEntries(Object.entries(o).map(([k, v]) => [Object.prototype.hasOwnProperty.call(JSONKEYS, k) ? JSONKEYS[k] : k, fixJson(v)])) : o;
+  try {
+    const old = [];
+    for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.indexOf("micro-rider.") === 0) old.push(k); }
+    for (const k of old) {
+      const nk = rename(k, KEYS);
+      if (nk !== k && localStorage.getItem(nk) !== null) continue;
+      let v = localStorage.getItem(k);
+      if (v !== null && Object.prototype.hasOwnProperty.call(VALUES, v)) v = VALUES[v];
+      else if (v && (v[0] === "{" || v[0] === "[")) { try { v = JSON.stringify(fixJson(JSON.parse(v))); } catch (e) { /* keep as is */ } }
+      if (v !== null && (nk !== k || v !== localStorage.getItem(k))) localStorage.setItem(nk, v);
+    }
+  } catch (e) { /* storage unavailable: nothing to import */ }
+})();
 const mmss = (s) => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
 
-// ---------------- état ----------------
-const etat = Noyau.creerEtat();
-const entree = { puissance: 0, cadence: 0, fc: 0 };
-const lecteur = Noyau.creerLecteur();
-const sim = { puissance: 150, cadence: 85, fc: 130, suivreCible: false };
-let historique = [], pauseAuto = false, derniereSeconde = -1;
-let defs = {}, defCourante = null;
-let consigneErg = false;
-let ajustErg = 0;                                           // ajustement de la cible ERG, en % (multiple de 5, −50 à +50)
-const PAS_ERG = 5, LIMITE_ERG = 50;
-const cibleAjustee = (w) => Math.max(0, Math.min(1000, Math.round(w * (1 + ajustErg / 100))));
-const signe = (n) => (n > 0 ? "+" : n < 0 ? "−" : "") + Math.abs(n);
-let sortie = Sortie.creer(), derniereSecondeEnr = -1, confirmeNouvelle = null;
-let rapport = Noyau.RAPPORTS.defaut;                         // rapport virtuel, 1 à 24
-let modeNom = "promenade", arcadeOuverte = false, borneJeux = null, entrees = null, surface = "asphalte", cyclistes = "garcon", voiture = "rare", zoomPart = 0.5;
+// ---------------- state ----------------
+const state = Core.createState();
+const input = { power: 0, cadence: 0, fc: 0 };
+const player = Core.createPlayer();
+const sim = { power: 150, cadence: 85, fc: 130, followTarget: false };
+let history = [], pauseAuto = false, lastSecond = -1;
+let captureScreen = null, finishedLe = null, captureTentee = false;   // screenshot taken ~3.5 s after a workout ends (zoom back to the full view)
+let historyFree = [], lastSecFree = -1;       // rolling trace (one sample per second) for the "free ride" graph, independent of the workout
+let defs = {}, defCurrent = null;
+let setpointErg = false;
+let adjustErg = 0;                                           // ERG target adjustment, in % (multiple of 5, −50 to +50)
+const STEP_ERG = 5, LIMIT_ERG = 50;
+const targetAdjusted = (w) => Math.max(0, Math.min(1000, Math.round(w * (1 + adjustErg / 100))));
+const sign = (n) => (n > 0 ? "+" : n < 0 ? "−" : "") + Math.abs(n);
+let ride = Ride.create(), lastSecondRec = -1, confirmNew = null;
+let gear = Core.GEARS.default;                         // virtual gear, 1 to 24
+let modeName = "stroll", arcadeOpen = false, cabinetGames = null, inputs = null, surface = "asphalt", cyclists = "boy", car = "rare", zoomPart = 0.5;
 const modes = {};
 
-// ---------------- journal et messages ----------------
-const lignes = [];
+// ---------------- log and messages ----------------
+const rows = [];
 function log(msg) {
   const t = new Date();
-  lignes.push(t.toLocaleTimeString("en-GB") + "." + String(t.getMilliseconds()).padStart(3, "0") + "  " + msg);
-  if (lignes.length > 600) lignes.shift();
-  try { localStorage.setItem("micro-rider.journal", lignes.slice(-300).join("\n")); } catch (e) { /* stockage indisponible */ }   // lu par start.html (rapport à envoyer)
-  const j = $("journal"); j.textContent = lignes.join("\n"); j.scrollTop = j.scrollHeight;
+  rows.push(t.toLocaleTimeString("en-GB") + "." + String(t.getMilliseconds()).padStart(3, "0") + "  " + msg);
+  if (rows.length > 600) rows.shift();
+  try { localStorage.setItem("micro-rider.logbook", rows.slice(-300).join("\n")); } catch (e) { /* storage unavailable */ }   // read by start.html (report to send)
+  const j = $("logbook"); j.textContent = rows.join("\n"); j.scrollTop = j.scrollHeight;
 }
 const info = (t) => { $("info").textContent = t || ""; };
-$("bCopierJournal").addEventListener("click", async () => {
-  try { await navigator.clipboard.writeText(lignes.join("\n")); log("Log copied to the clipboard."); }
+$("bCopyLogbook").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(rows.join("\n")); log("Log copied to the clipboard."); }
   catch (e) { log("Automatic copy failed: select the log text by hand."); }
 });
 
-// ---------------- séances ----------------
+// ---------------- workouts ----------------
 function fcMax() { const v = Number($("fcmax").value); return v >= 100 ? v : 190; }
 function ftp() { const v = Number($("ftp").value); return v > 0 ? v : 250; }
-function chargerDef(def) {
+function loadDef(def) {
   try {
-    const s = Noyau.construireSeance(def, ftp());
-    defCourante = def; lecteur.charger(s); remettreErg(); historique = []; pauseAuto = false;
-    log("Workout loaded: " + s.nom + " (" + mmss(s.duree) + ", FTP " + s.ftp + " W).");
+    const s = Core.buildWorkout(def, ftp());
+    defCurrent = def; player.load(s); resetErg(); history = []; pauseAuto = false;
+    log("Workout loaded: " + s.name + " (" + mmss(s.duration) + ", FTP " + s.ftp + " W).");
     info("");
   } catch (e) { info("⚠ Workout rejected: " + e.message); log("⚠ workout rejected: " + e.message); }
-  majTextes();
+  updateTexts();
 }
-function remplirSeances(selection) {
-  const sel = $("seance"); sel.innerHTML = '<option value="">No workout (free ride)</option>';
-  let groupe = null, groupeGh = null;
+function fillWorkouts(selection) {
+  const sel = $("workout"); sel.innerHTML = '<option value="">No workout (free ride)</option>';
+  let group = null, groupGh = null;
   for (const id in defs) {
-    const o = document.createElement("option"); o.value = id; o.textContent = defs[id].nom;
-    if (id.startsWith("dossier:")) {
-      if (!groupe) { groupe = document.createElement("optgroup"); groupe.label = "Folder: " + (dossierH ? dossierH.name : ""); sel.append(groupe); }
-      groupe.append(o);
+    const o = document.createElement("option"); o.value = id; o.textContent = defs[id].name;
+    if (id.startsWith("folder:")) {
+      if (!group) { group = document.createElement("optgroup"); group.label = "Folder: " + (folderH ? folderH.name : ""); sel.append(group); }
+      group.append(o);
     } else if (id.startsWith("github:")) {
-      if (!groupeGh) { groupeGh = document.createElement("optgroup"); groupeGh.label = "Zwift workouts (GitHub: " + GITHUB.repo + ")"; sel.append(groupeGh); }
-      groupeGh.append(o);
+      if (!groupGh) { groupGh = document.createElement("optgroup"); groupGh.label = "Zwift workouts (GitHub: " + GITHUB.repo + ")"; sel.append(groupGh); }
+      groupGh.append(o);
     } else sel.append(o);
   }
   sel.value = selection || "";
 }
-for (const s of Seances.SEANCES) defs[s.id] = s;
-$("seance").addEventListener("change", async (e) => {
-  const id = e.target.value; memo.ecrire("seance", id);
-  if (id && defs[id] && defs[id].paresseux && !(await lireDefDossier(id))) { e.target.value = ""; return; }
-  if (id) chargerDef(defs[id]); else { defCourante = null; lecteur.charger(null); historique = []; majTextes(); }
+for (const s of Workouts.WORKOUTS) defs[s.id] = s;
+$("workout").addEventListener("change", async (e) => {
+  const id = e.target.value; memo.write("workout", id);
+  if (id && defs[id] && defs[id].lazy && !(await readDefFolder(id))) { e.target.value = ""; return; }
+  if (id) loadDef(defs[id]); else { defCurrent = null; player.load(null); history = []; updateTexts(); }
 });
-// Séance d'un fichier du dossier : lue seulement quand on la choisit.
-async function lireDefDossier(id) {
+// Workout from a file in the folder: read only when it is chosen.
+async function readDefFolder(id) {
   const d = defs[id];
   try {
-    const f = await d.paresseux.getFile();
-    defs[id] = Object.assign({}, Seances.lireFichier(f.name, await f.text()), { nom: d.nom });
+    const f = await d.lazy.getFile();
+    defs[id] = Object.assign({}, Workouts.readFile(f.name, await f.text()), { name: d.name });
     return true;
-  } catch (err) { info("⚠ " + d.nom + " : " + err.message); log("⚠ folder, " + d.nom + " : " + err.message); return false; }
+  } catch (err) { info("⚠ " + d.name + " : " + err.message); log("⚠ folder, " + d.name + " : " + err.message); return false; }
 }
-// ---------------- séances .zwo d'un dépôt GitHub public ----------------
-// Liste = un appel à l'API GitHub (arbre du dépôt, gardé en mémoire du navigateur) ; chaque fichier n'est téléchargé qu'au moment où on le choisit.
+// ---------------- .zwo workouts from a public GitHub repository ----------------
+// List = one call to the GitHub API (repository tree, kept in the browser storage); each file is downloaded only when it is chosen.
 const GITHUB = { repo: "bdcheung/zwift_workouts", branches: ["master", "main"] };
-function definirSeancesGithub(chemins, branche) {
+function setWorkoutsGithub(paths, branch) {
   for (const id of Object.keys(defs)) if (id.startsWith("github:")) delete defs[id];
-  for (const chemin of chemins) {
-    const url = "https://raw.githubusercontent.com/" + GITHUB.repo + "/" + branche + "/" + chemin.split("/").map(encodeURIComponent).join("/");
-    const nom = chemin.replace(/\.zwo$/i, "");
-    defs["github:" + chemin] = { nom, paresseux: { getFile: async () => {
+  for (const path of paths) {
+    const url = "https://raw.githubusercontent.com/" + GITHUB.repo + "/" + branch + "/" + path.split("/").map(encodeURIComponent).join("/");
+    const name = path.replace(/\.zwo$/i, "");
+    defs["github:" + path] = { name, lazy: { getFile: async () => {
       const r = await fetch(url); if (!r.ok) throw new Error("download failed (HTTP " + r.status + ")");
-      const texte = await r.text(); return { name: chemin.split("/").pop(), text: async () => texte };
+      const text = await r.text(); return { name: path.split("/").pop(), text: async () => text };
     } } };
   }
 }
-async function listerGithub() {
+async function listGithub() {
   const b = $("bGithub"); b.disabled = true; b.textContent = "Loading…";
   try {
-    let arbre = null, branche = null;
+    let tree = null, branch = null;
     for (const br of GITHUB.branches) {
-      const r = await fetch("https://api.github.com/repos/" + GITHUB.repo + "/git/trees/" + br + "?recursive=1");
-      if (r.ok) { arbre = await r.json(); branche = br; break; }
+      const r = await fetch("https://api.github.com/rest/" + GITHUB.repo + "/git/trees/" + br + "?recursive=1");
+      if (r.ok) { tree = await r.json(); branch = br; break; }
       if (r.status === 403 || r.status === 429) throw new Error("GitHub rate limit reached, try again in a few minutes");
     }
-    if (!arbre) throw new Error("repository not found");
-    const chemins = arbre.tree.filter((e) => e.type === "blob" && /\.zwo$/i.test(e.path)).map((e) => e.path).sort((a, c) => a.localeCompare(c, "en", { sensitivity: "base" }));
-    if (!chemins.length) throw new Error("no .zwo file in the repository");
-    try { localStorage.setItem("micro-rider.github", JSON.stringify({ branche, chemins })); } catch (e) { /* stockage indisponible */ }
-    const courant = $("seance").value || memo.lire("seance", "");
-    definirSeancesGithub(chemins, branche); remplirSeances(defs[courant] ? courant : "");
-    log("GitHub workouts: " + chemins.length + " .zwo file(s) from " + GITHUB.repo + ".");
-    info(chemins.length + " Zwift workouts added to the workout list (group “GitHub”). Each one downloads when you pick it.");
-    majBoutonGithub(chemins.length);
-  } catch (e) { info("⚠ GitHub workouts: " + e.message); log("⚠ GitHub workouts: " + e.message); majBoutonGithub(); }
+    if (!tree) throw new Error("repository not found");
+    const paths = tree.tree.filter((e) => e.type === "blob" && /\.zwo$/i.test(e.path)).map((e) => e.path).sort((a, c) => a.localeCompare(c, "en", { sensitivity: "base" }));
+    if (!paths.length) throw new Error("no .zwo file in the repository");
+    try { localStorage.setItem("micro-rider.github", JSON.stringify({ branch, paths })); } catch (e) { /* storage unavailable */ }
+    const current = $("workout").value || memo.read("workout", "");
+    setWorkoutsGithub(paths, branch); fillWorkouts(defs[current] ? current : "");
+    log("GitHub workouts: " + paths.length + " .zwo file(s) from " + GITHUB.repo + ".");
+    info(paths.length + " Zwift workouts added to the workout list (group “GitHub”). Each one downloads when you pick it.");
+    updateButtonGithub(paths.length);
+  } catch (e) { info("⚠ GitHub workouts: " + e.message); log("⚠ GitHub workouts: " + e.message); updateButtonGithub(); }
   b.disabled = false;
 }
-function majBoutonGithub(n) { $("bGithub").textContent = n ? "↻ Zwift workouts (" + n + ")" : "Zwift workouts (GitHub)"; }
-$("bGithub").addEventListener("click", listerGithub);
-function restaurerGithub() {      // liste mémorisée par un clic précédent : disponible sans réseau jusqu'au choix d'une séance
+function updateButtonGithub(n) { $("bGithub").textContent = n ? "↻ Zwift workouts (" + n + ")" : "Zwift workouts (GitHub)"; }
+$("bGithub").addEventListener("click", listGithub);
+function restoreGithub() {      // list remembered from a previous click: available offline until a workout is chosen
   try {
     const m = JSON.parse(localStorage.getItem("micro-rider.github") || "null");
-    if (m && Array.isArray(m.chemins) && m.chemins.length) { definirSeancesGithub(m.chemins, m.branche || GITHUB.branches[0]); majBoutonGithub(m.chemins.length); }
-  } catch (e) { /* mémoire illisible : ignorée */ }
+    if (m && Array.isArray(m.paths) && m.paths.length) { setWorkoutsGithub(m.paths, m.branch || GITHUB.branches[0]); updateButtonGithub(m.paths.length); }
+  } catch (e) { /* unreadable storage: ignored */ }
 }
-// ---------------- dossier de séances (Chrome / Edge) ----------------
-let dossierH = null;
-function majBoutonsDossier(texte) {
-  const dispo = Dossier.disponible();
-  $("bDossier").hidden = !dispo; $("bDossierAutre").hidden = !dispo || !dossierH;
-  if (dispo) $("bDossier").textContent = texte || (dossierH ? "↻ “" + dossierH.name + "”" : "Workout folder…");
+// ---------------- workout folder (Chrome / Edge) ----------------
+let folderH = null;
+function updateButtonsFolder(text) {
+  const available = Folder.available();
+  $("bFolder").hidden = !available; $("bFolderOther").hidden = !available || !folderH;
+  if (available) $("bFolder").textContent = text || (folderH ? "↻ “" + folderH.name + "”" : "Workout folder…");
 }
-async function listerDossier() {
+async function listFolder() {
   try {
-    const liste = await Dossier.lister(dossierH);
-    const courant = $("seance").value || memo.lire("seance", "");
-    for (const id of Object.keys(defs)) if (id.startsWith("dossier:")) delete defs[id];
-    for (const f of liste) defs["dossier:" + f.chemin] = { paresseux: f.handle, nom: f.nom };
-    const garde = defs[courant] ? courant : "";
-    remplirSeances(garde);
-    majBoutonsDossier("↻ « " + dossierH.name + " » (" + liste.length + ")");
-    log("Workout folder “" + dossierH.name + "”: " + liste.length + " file(s).");
-    if (garde && garde.startsWith("dossier:") && !defCourante && await lireDefDossier(garde)) chargerDef(defs[garde]);
+    const list = await Folder.list(folderH);
+    const current = $("workout").value || memo.read("workout", "");
+    for (const id of Object.keys(defs)) if (id.startsWith("folder:")) delete defs[id];
+    for (const f of list) defs["folder:" + f.path] = { lazy: f.handle, name: f.name };
+    const guard = defs[current] ? current : "";
+    fillWorkouts(guard);
+    updateButtonsFolder("↻ “" + folderH.name + "” (" + list.length + ")");
+    log("Workout folder “" + folderH.name + "”: " + list.length + " file(s).");
+    if (guard && guard.startsWith("folder:") && !defCurrent && await readDefFolder(guard)) loadDef(defs[guard]);
     info("");
   } catch (e) { info("⚠ Unreadable folder: " + e.message); log("⚠ folder: " + e.message); }
 }
-async function choisirDossier() {
-  try { dossierH = await Dossier.choisir(); } catch (e) { if (e && e.name !== "AbortError") { info("⚠ Folder: " + e.message); log("⚠ folder: " + e.message); } return; }
-  await listerDossier();
+async function chooseFolder() {
+  try { folderH = await Folder.choose(); } catch (e) { if (e && e.name !== "AbortError") { info("⚠ Folder: " + e.message); log("⚠ folder: " + e.message); } return; }
+  await listFolder();
 }
-$("bDossier").addEventListener("click", async () => {
-  if (!dossierH) return choisirDossier();
-  if (await Dossier.permission(dossierH, true) === "granted") await listerDossier(); else info("Permission denied for folder “" + dossierH.name + "”.");
+$("bFolder").addEventListener("click", async () => {
+  if (!folderH) return chooseFolder();
+  if (await Folder.permission(folderH, true) === "granted") await listFolder(); else info("Permission denied for folder “" + folderH.name + "”.");
 });
-$("bDossierAutre").addEventListener("click", choisirDossier);
-async function initDossier() {
-  if (!Dossier.disponible()) { majBoutonsDossier(); return; }
-  dossierH = await Dossier.restaurer(); majBoutonsDossier();
-  if (!dossierH) return;
-  if (await Dossier.permission(dossierH, false) === "granted") await listerDossier();
-  else majBoutonsDossier("Allow “" + dossierH.name + " »");
+$("bFolderOther").addEventListener("click", chooseFolder);
+async function initFolder() {
+  if (!Folder.available()) { updateButtonsFolder(); return; }
+  folderH = await Folder.restore(); updateButtonsFolder();
+  if (!folderH) return;
+  if (await Folder.permission(folderH, false) === "granted") await listFolder();
+  else updateButtonsFolder("Allow “" + folderH.name + "”");
 }
-$("ftp").addEventListener("change", () => { memo.ecrire("ftp", $("ftp").value); if (defCourante && lecteur.etat !== "en cours" && lecteur.etat !== "pause") chargerDef(defCourante); });
-$("fichier").addEventListener("change", async (e) => {
+$("ftp").addEventListener("change", () => { memo.write("ftp", $("ftp").value); if (defCurrent && player.state !== "running" && player.state !== "pause") loadDef(defCurrent); });
+$("file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; e.target.value = ""; if (!f) return;
   try {
-    const def = Seances.lireFichier(f.name, await f.text());
-    const id = "fichier:" + f.name; defs[id] = Object.assign({}, def, { nom: def.nom || f.name });
-    remplirSeances(id); chargerDef(defs[id]);
+    const def = Workouts.readFile(f.name, await f.text());
+    const id = "file:" + f.name; defs[id] = Object.assign({}, def, { name: def.name || f.name });
+    fillWorkouts(id); loadDef(defs[id]);
   } catch (err) { info("⚠ " + f.name + " : " + err.message); log("⚠ file " + f.name + " : " + err.message); }
 });
-$("bDemarrer").addEventListener("click", () => {
-  if (lecteur.etat === "prete" || lecteur.etat === "finie") {
-    historique = []; derniereSeconde = -1; lecteur.demarrer(); log("Workout started.");
-    fixerRapport(Noyau.RAPPORTS.defaut, "workout start"); remettreErg();
+$("bStart").addEventListener("click", () => {
+  if (player.state === "ready" || player.state === "finished") {
+    history = []; lastSecond = -1; player.start(); log("Workout started.");
+    setGear(Core.GEARS.default, "workout start"); resetErg();
   }
-  else if (lecteur.etat === "en cours") { lecteur.pause(); pauseAuto = false; log("Workout paused."); }
-  else if (lecteur.etat === "pause") { lecteur.reprendre(); pauseAuto = false; log("Workout resumed."); }
-  majTextes();
+  else if (player.state === "running") { player.pause(); pauseAuto = false; log("Workout paused."); }
+  else if (player.state === "pause") { player.resume(); pauseAuto = false; log("Workout resumed."); }
+  updateTexts();
 });
-$("bArreter").addEventListener("click", () => { remettreErg(); lecteur.arreter(); historique = []; pauseAuto = false; log("Workout stopped."); majTextes(); });
+$("bStop").addEventListener("click", () => { resetErg(); player.stop(); history = []; pauseAuto = false; log("Workout stopped: back to free ride (the ride keeps recording)."); updateTexts(); });
 
 // ---------------- Bluetooth ----------------
-BLE.crochets.log = log; BLE.crochets.info = info;
-BLE.crochets.change = majBoutonsBle;
-BLE.crochets.trainerPerdu = () => {
-  if (lecteur.etat === "en cours") { lecteur.pause(); pauseAuto = true; info("Trainer disconnected: workout paused."); }
-  majSources();
+BLE.hooks.log = log; BLE.hooks.info = info;
+BLE.hooks.change = updateButtonsBle;
+BLE.hooks.trainerLost = () => {
+  if (player.state === "running") { player.pause(); pauseAuto = true; info("Trainer disconnected: workout paused."); }
+  updateSources();
 };
-BLE.crochets.trainerConnecte = () => {
-  if (pauseAuto && lecteur.etat === "pause") { lecteur.reprendre(); pauseAuto = false; log("Workout resumed after reconnecting."); }
-  majSources();
+BLE.hooks.trainerConnect = () => {
+  if (pauseAuto && player.state === "pause") { player.resume(); pauseAuto = false; log("Workout resumed after reconnecting."); }
+  updateSources();
 };
-function majBoutonsBle() {
-  for (const [id, S, nom, libre, titre] of [
+function updateButtonsBle() {
+  for (const [id, S, name, free, title] of [
     ["bTrainer", BLE.TR, "Trainer", "Connect trainer", "Zwift Hub or another FTMS trainer"],
     ["bFc", BLE.FC, "Cardio", "Connect heart rate", "Bluetooth heart-rate sensor (HW9, watch in broadcast mode…)"],
     ["bCad", BLE.CAD, "Cadence", "Connect cadence", "Standalone Bluetooth cadence sensor (Garmin, Wahoo…): takes priority over the trainer cadence"]
   ]) {
     const b = $(id);
-    b.className = "conn" + (S.connecte ? " ok" : S.connexion ? " att" : "");
-    b.querySelector(".txt").textContent = S.connecte ? ((S.device && S.device.name) || nom) + "  ✕" : S.connexion ? "Connecting…" : libre;
-    b.title = S.connecte ? "Click to disconnect" : titre;
+    b.className = "conn" + (S.connect ? " ok" : S.connection ? " att" : "");
+    b.querySelector(".txt").textContent = S.connect ? ((S.device && S.device.name) || name) + "  ✕" : S.connection ? "Connecting…" : free;
+    b.title = S.connect ? "Click to disconnect" : title;
   }
-  majSources();
+  updateSources();
 }
-function majSources() {
-  const tr = BLE.TR.connecte, fc = BLE.FC.connecte, cad = BLE.CAD.connecte;
-  $("sP").disabled = tr; $("sC").disabled = tr || cad; $("sF").disabled = fc; $("suivre").disabled = tr;
+function updateSources() {
+  const tr = BLE.TR.connect, fc = BLE.FC.connect, cad = BLE.CAD.connect;
+  $("sP").disabled = tr; $("sC").disabled = tr || cad; $("sF").disabled = fc; $("follow").disabled = tr;
   if (tr) $("sim").open = false;
 }
-// ---- mémoire des appareils Bluetooth ----
-// À chaque connexion réussie, on retient l'appareil (identifiant + nom). Au clic sur le bouton de connexion, si Chrome
-// connaît encore l'appareil (navigator.bluetooth.getDevices), on s'y reconnecte sans rouvrir la liste de choix ;
-// sinon, ou si cette reconnexion échoue, le clic suivant ouvre la liste. Au démarrage, on tente la même reconnexion
-// (désactivable dans les options). Les identifiants sont ceux de Chrome pour cette page : rien ne sort de l'ordinateur.
+// ---- memory of Bluetooth devices ----
+// After each successful connection, the device (id + name) is remembered. When the connect button is clicked, if Chrome
+// still knows the device (navigator.bluetooth.getDevices), we reconnect to it without reopening the picker;
+// otherwise, or if that reconnection fails, the next click opens the picker. At startup, the same reconnection is attempted
+// (can be disabled in the options). The ids are Chrome's for this page: nothing leaves the computer.
 const ROLES = { trainer: "Trainer", fc: "Cardio", click: "Click", cad: "Cadence" };
-const memoire = {
-  lire(role) { try { const v = JSON.parse(memo.lire("bt." + role, "")); return v && v.id ? v : null; } catch (e) { return null; } },
-  ecrire(role, d) { memo.ecrire("bt." + role, JSON.stringify({ id: d.id, nom: d.name || "" })); },
-  oublier(role) { memo.ecrire("bt." + role, ""); }
+const memory = {
+  read(role) { try { const v = JSON.parse(memo.read("bt." + role, "")); return v && v.id ? v : null; } catch (e) { return null; } },
+  write(role, d) { memo.write("bt." + role, JSON.stringify({ id: d.id, name: d.name || "" })); },
+  forget(role) { memo.write("bt." + role, ""); }
 };
-const forcerChoix = {};                                      // rôle → true quand la reconnexion directe a échoué : le prochain clic ouvre la liste
-function crochetMemoriser(role, device) { memoire.ecrire(role, device); delete forcerChoix[role]; majAppareils(); }
-BLE.crochets.memoriser = crochetMemoriser; Click.crochets.memoriser = crochetMemoriser;
-async function appareilMemorise(role) {
-  const m = memoire.lire(role); if (!m || forcerChoix[role]) return null;
-  const liste = await BLE.appareilsAutorises();
-  return (liste && liste.find((d) => d.id === m.id)) || null;
+const forceChoice = {};                                      // role → true when the direct reconnection failed: the next click opens the picker
+function hookRemember(role, device) { memory.write(role, device); delete forceChoice[role]; updateDevices(); }
+BLE.hooks.remember = hookRemember; Click.hooks.remember = hookRemember;
+async function deviceRemembered(role) {
+  const m = memory.read(role); if (!m || forceChoice[role]) return null;
+  const list = await BLE.devicesAllowed();
+  return (list && list.find((d) => d.id === m.id)) || null;
 }
-const lanceurs = {
-  trainer: (d) => BLE.connecterTrainer(d), fc: (d) => BLE.connecterFc(d), click: (d) => Click.connecter(d), cad: (d) => BLE.connecterCadence(d)
+const launchers = {
+  trainer: (d) => BLE.connectTrainer(d), fc: (d) => BLE.connectFc(d), click: (d) => Click.connect(d), cad: (d) => BLE.connectCadence(d)
 };
-const connecte = { trainer: () => BLE.TR.connecte, fc: () => BLE.FC.connecte, click: () => Click.CK.connecte, cad: () => BLE.CAD.connecte };
-const enCours = { trainer: () => BLE.TR.connexion, fc: () => BLE.FC.connexion, click: () => Click.CK.connexion, cad: () => BLE.CAD.connexion };
-async function connecterRole(role) {
-  const d = await appareilMemorise(role);
-  await lanceurs[role](d || undefined);
-  if (d && !connecte[role]()) { forcerChoix[role] = true; info(ROLES[role] + ": the remembered device does not respond. Click again to pick one from the list."); }
+const connect = { trainer: () => BLE.TR.connect, fc: () => BLE.FC.connect, click: () => Click.CK.connect, cad: () => BLE.CAD.connect };
+const enRunning = { trainer: () => BLE.TR.connection, fc: () => BLE.FC.connection, click: () => Click.CK.connection, cad: () => BLE.CAD.connection };
+async function connectRole(role) {
+  const d = await deviceRemembered(role);
+  await launchers[role](d || undefined);
+  if (d && !connect[role]()) { forceChoice[role] = true; info(ROLES[role] + ": the remembered device does not respond. Click again to pick one from the list."); }
 }
-$("bTrainer").addEventListener("click", () => { if (BLE.TR.connexion) return; if (BLE.TR.connecte) BLE.deconnecterTrainer(); else connecterRole("trainer"); });
-$("bFc").addEventListener("click", () => { if (BLE.FC.connexion) return; if (BLE.FC.connecte) BLE.deconnecterFc(); else connecterRole("fc"); });
-$("bCad").addEventListener("click", () => { if (BLE.CAD.connexion) return; if (BLE.CAD.connecte) BLE.deconnecterCadence(); else connecterRole("cad"); });
-async function reconnexionAuto() {
-  if (memo.lire("btAuto", "1") !== "1" || !BLE.disponible()) return;
-  const liste = await BLE.appareilsAutorises();
-  if (liste === null) { log("Automatic reconnection impossible: this browser cannot find the already-authorised devices."); return; }
-  log("Bluetooth devices already authorised for this page: " + liste.length + ".");
+$("bTrainer").addEventListener("click", () => { if (BLE.TR.connection) return; if (BLE.TR.connect) BLE.disconnectTrainer(); else connectRole("trainer"); });
+$("bFc").addEventListener("click", () => { if (BLE.FC.connection) return; if (BLE.FC.connect) BLE.disconnectFc(); else connectRole("fc"); });
+$("bCad").addEventListener("click", () => { if (BLE.CAD.connection) return; if (BLE.CAD.connect) BLE.disconnectCadence(); else connectRole("cad"); });
+async function reconnectionAuto() {
+  if (memo.read("btAuto", "1") !== "1" || !BLE.available()) return;
+  const list = await BLE.devicesAllowed();
+  if (list === null) { log("Automatic reconnection impossible: this browser cannot find the already-authorised devices."); return; }
+  log("Bluetooth devices already authorised for this page: " + list.length + ".");
   for (const role of ["trainer", "fc", "cad", "click"]) {
-    const m = memoire.lire(role); if (!m || connecte[role]() || enCours[role]()) continue;
-    const d = liste.find((x) => x.id === m.id);
-    if (!d) { log("Automatic reconnection: " + ROLES[role] + " “" + m.nom + "” is no longer authorised, it must be picked again."); continue; }
-    await lanceurs[role](d);
-    if (!connecte[role]()) log("Automatic reconnection: " + ROLES[role] + " “" + m.nom + "” does not respond.");
+    const m = memory.read(role); if (!m || connect[role]() || enRunning[role]()) continue;
+    const d = list.find((x) => x.id === m.id);
+    if (!d) { log("Automatic reconnection: " + ROLES[role] + " “" + m.name + "” is no longer authorised, it must be picked again."); continue; }
+    await launchers[role](d);
+    if (!connect[role]()) log("Automatic reconnection: " + ROLES[role] + " “" + m.name + "” does not respond.");
   }
   info("");
 }
-function majAppareils() {
+function updateDevices() {
   for (const role of Object.keys(ROLES)) {
-    const m = memoire.lire(role);
-    $("m" + ROLES[role]).textContent = m ? (m.nom || "(unnamed)") : "aucun";
+    const m = memory.read(role);
+    $("m" + ROLES[role]).textContent = m ? (m.name || "(unnamed)") : "no";
     $("o" + ROLES[role]).disabled = !m;
   }
 }
-for (const role of Object.keys(ROLES)) $("o" + ROLES[role]).addEventListener("click", () => { memoire.oublier(role); delete forcerChoix[role]; log(ROLES[role] + ": remembered device forgotten."); majAppareils(); });
-$("btAuto").checked = memo.lire("btAuto", "1") === "1";
-$("btAuto").addEventListener("change", (e) => memo.ecrire("btAuto", e.target.checked ? "1" : "0"));
-if (!(navigator.bluetooth && navigator.bluetooth.getDevices)) $("infoAppareils").textContent = "This browser cannot reconnect without asking again: only the name of the last device is remembered.";
-// Zwift Click : ses deux boutons changent de rapport (voir plus bas).
-Click.crochets.log = log; Click.crochets.info = info; Click.crochets.change = majBoutonClick;
-function majBoutonClick() {
+for (const role of Object.keys(ROLES)) $("o" + ROLES[role]).addEventListener("click", () => { memory.forget(role); delete forceChoice[role]; log(ROLES[role] + ": remembered device forgotten."); updateDevices(); });
+$("btAuto").checked = memo.read("btAuto", "1") === "1";
+$("btAuto").addEventListener("change", (e) => memo.write("btAuto", e.target.checked ? "1" : "0"));
+if (!(navigator.bluetooth && navigator.bluetooth.getDevices)) $("infoDevices").textContent = "This browser cannot reconnect without asking again: only the name of the last device is remembered.";
+// Zwift Click: its two buttons change gear (see below).
+Click.hooks.log = log; Click.hooks.info = info; Click.hooks.change = updateButtonClick;
+function updateButtonClick() {
   const K = Click.CK, b = $("bClick");
-  b.className = "conn" + (K.connecte ? " ok" : K.connexion ? " att" : "");
-  b.querySelector(".txt").textContent = K.connecte ? ((K.device && K.device.name) || "Zwift Click") + "  ✕" : K.connexion ? "Connecting…" : "Connect Click";
-  b.title = K.connecte ? "Buttons: 1 = harder gear, 2 = easier" + (K.batterie !== null ? " · battery " + K.batterie + " %" : "") + " · click to disconnect" : "Zwift Click: changes the virtual gear";
+  b.className = "conn" + (K.connect ? " ok" : K.connection ? " att" : "");
+  b.querySelector(".txt").textContent = K.connect ? ((K.device && K.device.name) || "Zwift Click") + "  ✕" : K.connection ? "Connecting…" : "Connect Click";
+  b.title = K.connect ? "Buttons: 1 = harder gear, 2 = easier" + (K.battery !== null ? " · battery " + K.battery + " %" : "") + " · click to disconnect" : "Zwift Click: changes the virtual gear";
 }
-$("bClick").addEventListener("click", () => { if (Click.CK.connexion && !Click.CK.connecte) return; if (Click.CK.connecte) Click.deconnecter(); else connecterRole("click"); });
-if (!BLE.disponible()) {
+$("bClick").addEventListener("click", () => { if (Click.CK.connection && !Click.CK.connect) return; if (Click.CK.connect) Click.disconnect(); else connectRole("click"); });
+if (!BLE.available()) {
   $("bTrainer").disabled = true; $("bFc").disabled = true; $("bCad").disabled = true; $("bClick").disabled = true;
   info("Web Bluetooth is not available in this browser: use Chrome, Edge or Opera. The simulation sliders remain usable.");
 }
 
-// ---------------- simulation (sans matériel) ----------------
-for (const [id, cle, sortie] of [["sP", "puissance", "oP"], ["sC", "cadence", "oC"], ["sF", "fc", "oF"]]) {
-  const el = $(id), out = $(sortie);
-  const lire = () => { sim[cle] = Number(el.value); out.textContent = el.value; };
-  el.addEventListener("input", lire); lire();
+// ---------------- simulation (no hardware) ----------------
+for (const [id, key, ride] of [["sP", "power", "oP"], ["sC", "cadence", "oC"], ["sF", "fc", "oF"]]) {
+  const el = $(id), out = $(ride);
+  const read = () => { sim[key] = Number(el.value); out.textContent = el.value; };
+  el.addEventListener("input", read); read();
 }
-$("suivre").addEventListener("change", (e) => { sim.suivreCible = e.target.checked; });
+$("follow").addEventListener("change", (e) => { sim.followTarget = e.target.checked; });
 
-// ---------------- rapports virtuels et touches ----------------
-// Le Hub n'a qu'un pignon : un rapport (1 à 24) est traduit en pente simulée (Noyau.penteDuRapport).
-// Il ne joue qu'en résistance libre ; pendant un palier ERG la puissance est imposée par la séance.
-const NOMS_TOUCHES = { "+": "+ (plus)", "-": "− (minus)", ArrowUp: "↑ Up", ArrowDown: "↓ Down", ArrowLeft: "← Left", ArrowRight: "→ Right", PageUp: "Page ↑", PageDown: "Page ↓" };
-const nomTouche = (k) => NOMS_TOUCHES[k] || (k.length === 1 ? k.toUpperCase() : k);
-// Les rapports vont aux deux boutons pressoirs de la borne (touches + et −, comme le Zwift Click) ; le joystick fait
-// haut = boost, bas = frein ; gauche/droite (changer de file) n'ont pas encore d'action : seul le halo réagit.
-const DEFAUT_TOUCHES = { plus: "+", moins: "-", boost: "ArrowUp", frein: "ArrowDown", gauche: "ArrowLeft", droite: "ArrowRight" };
-const ACTIONS = Object.keys(DEFAUT_TOUCHES);
+// ---------------- virtual gears and keys ----------------
+// The Hub has a single sprocket: a gear (1 to 24) is translated into a simulated slope (Core.gearSlope).
+// It only plays in free resistance; during an ERG stage the power is imposed by the workout.
+const NAMES_KEYS = { "+": "+ (plus)", "-": "− (minus)", ArrowUp: "↑ Up", ArrowDown: "↓ Down", ArrowLeft: "← Left", ArrowRight: "→ Right", PageUp: "Page ↑", PageDown: "Page ↓" };
+const nameKey = (k) => NAMES_KEYS[k] || (k.length === 1 ? k.toUpperCase() : k);
+// The gears go to the two push buttons of the cabinet (+ and − keys, like the Zwift Click); the joystick does
+// up = boost, down = brake; left/right (changing lanes) have no action yet: only the halo reacts.
+const DEFAULT_KEYS = { plus: "+", minus: "-", boost: "ArrowUp", brake: "ArrowDown", left: "ArrowLeft", right: "ArrowRight" };
+const ACTIONS = Object.keys(DEFAULT_KEYS);
 const cap = (a) => a[0].toUpperCase() + a.slice(1);
-const touches = {}; for (const a of ACTIONS) touches[a] = memo.lire("touche." + a, DEFAUT_TOUCHES[a]);
-const minuscule = (k) => (k.length === 1 ? k.toLowerCase() : k);
-const minuteurs = {};
+const keys = {}; for (const a of ACTIONS) keys[a] = memo.read("key." + a, DEFAULT_KEYS[a]);
+const lowercase = (k) => (k.length === 1 ? k.toLowerCase() : k);
+const timers = {};
 function flash(id, cls = "flash", ms = 180) {
-  const b = $(id); b.classList.add(cls); clearTimeout(minuteurs[id + cls]);
-  minuteurs[id + cls] = setTimeout(() => b.classList.remove(cls), ms);
+  const b = $(id); b.classList.add(cls); clearTimeout(timers[id + cls]);
+  timers[id + cls] = setTimeout(() => b.classList.remove(cls), ms);
 }
-// Résistance libre : « 10/24 » (rapport virtuel = pente simulée). Palier ERG : « ERG 110 % » (la cible de la séance multipliée par 100 % + l'ajustement).
-function majRapport() {
-  const html = consigneErg ? "ERG " + (100 + ajustErg) + "<small> %</small>" : rapport + "<small>/" + Noyau.RAPPORTS.max + "</small>";
-  if ($("rapport").innerHTML !== html) $("rapport").innerHTML = html;
-  const p = Noyau.penteDuRapport(rapport);
-  $("rapport").title = consigneErg ? "ERG target at " + (100 + ajustErg) + " % of the workout (− and +: " + PAS_ERG + " % per notch)"
+// Free resistance: "10/24" (virtual gear = simulated slope). ERG stage: "ERG 110 %" (the workout target multiplied by 100 % + the adjustment).
+function updateGear() {
+  const html = setpointErg ? "ERG " + (100 + adjustErg) + "<small> %</small>" : gear + "<small>/" + Core.GEARS.max + "</small>";
+  if ($("gear").innerHTML !== html) $("gear").innerHTML = html;
+  const p = Core.slopeDuGear(gear);
+  $("gear").title = setpointErg ? "ERG target at " + (100 + adjustErg) + " % of the workout (− and +: " + STEP_ERG + " % per notch)"
     : "Simulated slope: " + (p > 0 ? "+" : "") + String(p) + " %";
-  $("groupeRapport").classList.toggle("erg", consigneErg);
+  $("groupGear").classList.toggle("erg", setpointErg);
 }
-function ajusterErg(delta, source) {
-  const n = Math.max(-LIMITE_ERG, Math.min(LIMITE_ERG, ajustErg + delta));
-  if (n === ajustErg) return false;
-  ajustErg = n; majRapport();
+function changeErg(delta, source) {
+  const n = Math.max(-LIMIT_ERG, Math.min(LIMIT_ERG, adjustErg + delta));
+  if (n === adjustErg) return false;
+  adjustErg = n; updateGear();
   log("ERG target: " + (100 + n) + " % of the workout (" + source + ").");
   return true;
 }
-function remettreErg() { if (ajustErg !== 0) { ajustErg = 0; majRapport(); } }
-function arcadeJoystick(dir) { if (modes.arcade && modes.arcade.pret && modes.arcade.obj.joystick) modes.arcade.obj.joystick(dir); }
-function arcadeHaut(v) { if (modes.arcade && modes.arcade.pret && modes.arcade.obj.joystickHaut) modes.arcade.obj.joystickHaut(v); }
-function arcadeSignal(nom) { if (modes.arcade && modes.arcade.pret && modes.arcade.obj.signal) modes.arcade.obj.signal(nom); }
-function fixerRapport(g, source) {
-  const n = Math.min(Noyau.RAPPORTS.max, Math.max(Noyau.RAPPORTS.min, g));
-  if (n === rapport) return false;
-  rapport = n; majRapport();
-  const p = Noyau.penteDuRapport(n);
-  log("Gear " + n + "/" + Noyau.RAPPORTS.max + " (simulated slope " + (p > 0 ? "+" : "") + String(p) + " %), " + source + ".");
+function resetErg() { if (adjustErg !== 0) { adjustErg = 0; updateGear(); } }
+function arcadeJoystick(dir) { if (modes.arcade && modes.arcade.ready && modes.arcade.obj.joystick) modes.arcade.obj.joystick(dir); }
+function arcadeUp(v) { if (modes.arcade && modes.arcade.ready && modes.arcade.obj.joystickUp) modes.arcade.obj.joystickUp(v); }
+function arcadeSignal(name) { if (modes.arcade && modes.arcade.ready && modes.arcade.obj.signal) modes.arcade.obj.signal(name); }
+function setGear(g, source) {
+  const n = Math.min(Core.GEARS.max, Math.max(Core.GEARS.min, g));
+  if (n === gear) return false;
+  gear = n; updateGear();
+  const p = Core.slopeDuGear(n);
+  log("Gear " + n + "/" + Core.GEARS.max + " (simulated slope " + (p > 0 ? "+" : "") + String(p) + " %), " + source + ".");
   return true;
 }
-function changerRapport(delta, source) {
-  flash(delta > 0 ? "bPlus" : "bMoins");
-  arcadeSignal(delta > 0 ? "plus" : "moins");
-  if (consigneErg) return ajusterErg(delta * PAS_ERG, source);        // pendant un palier ERG : la cible change, pas la pente
-  return fixerRapport(rapport + delta, source);
+function changeGear(delta, source) {
+  flash(delta > 0 ? "bPlus" : "bMinus");
+  arcadeSignal(delta > 0 ? "plus" : "minus");
+  if (setpointErg) return changeErg(delta * STEP_ERG, source);        // during an ERG stage: the target changes, not the slope
+  return setGear(gear + delta, source);
 }
-$("bPlus").addEventListener("click", () => changerRapport(+1, "button"));
-$("bMoins").addEventListener("click", () => changerRapport(-1, "button"));
+$("bPlus").addEventListener("click", () => changeGear(+1, "button"));
+$("bMinus").addEventListener("click", () => changeGear(-1, "button"));
 
-// Frein (tenu) et boost (une impulsion, puis pause) : uniquement le vélo virtuel.
-let frein = false;
-function tenirFrein(v) {
-  if (frein === v) return;
-  frein = v; $("bFrein").classList.toggle("frein-actif", v);
+// Brake (held) and boost (one impulse, then a pause): virtual bike only.
+let brake = false;
+function holdBrake(v) {
+  if (brake === v) return;
+  brake = v; $("bBrake").classList.toggle("brake-active", v);
   if (v) log("Brake."); 
 }
-function lancerBoost(source) {
-  arcadeSignal("boost");                                      // le joystick de la borne se pousse vers l'écran un instant, qu'il y ait boost ou refus
-  if (Noyau.declencherBoost(etat)) { log("Boost (" + source + "): +" + Math.round(Noyau.BOOST.facteur * 100) + " % for " + Noyau.BOOST.duree + " s."); majBoost(); return true; }
-  flash("bBoost", "refus", 200);
+function launchBoost(source) {
+  arcadeSignal("boost");                                      // the cabinet joystick is pushed toward the screen for a moment, whether the boost goes through or is refused
+  if (Core.triggerBoost(state)) { log("Boost (" + source + "): +" + Math.round(Core.BOOST.factor * 100) + " % for " + Core.BOOST.duration + " s."); updateBoost(); return true; }
+  flash("bBoost", "refusal", 200);
   return false;
 }
-function majBoost() {
-  const b = Noyau.etatBoost(etat), el = $("bBoost");
-  const texte = b.actif ? "Boost " + Math.ceil(b.reste) + " s" : !b.pret ? "Boost (" + Math.ceil(b.attente) + " s)" : "Boost";
-  if (el.textContent !== texte) el.textContent = texte;
-  el.classList.toggle("boost-actif", b.actif); el.classList.toggle("boost-attente", !b.actif && !b.pret);
+function updateBoost() {
+  const b = Core.stateBoost(state), el = $("bBoost");
+  const text = b.active ? "Boost " + Math.ceil(b.remaining) + " s" : !b.ready ? "Boost (" + Math.ceil(b.wait) + " s)" : "Boost";
+  if (el.textContent !== text) el.textContent = text;
+  el.classList.toggle("boost-active", b.active); el.classList.toggle("boost-wait", !b.active && !b.ready);
 }
-$("bBoost").addEventListener("click", () => lancerBoost("button"));
-$("bFrein").addEventListener("pointerdown", (e) => { $("bFrein").setPointerCapture(e.pointerId); tenirFrein(true); });
-for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) $("bFrein").addEventListener(ev, () => tenirFrein(false));
-window.addEventListener("blur", () => { tenirFrein(false); arcadeJoystick(0); arcadeHaut(false); });
+$("bBoost").addEventListener("click", () => launchBoost("button"));
+$("bBrake").addEventListener("pointerdown", (e) => { $("bBrake").setPointerCapture(e.pointerId); holdBrake(true); });
+for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) $("bBrake").addEventListener(ev, () => holdBrake(false));
+window.addEventListener("blur", () => { holdBrake(false); arcadeJoystick(0); arcadeUp(false); });
 
-let capture = null;                                             // action en cours de choix d'une touche
-function majTouches() {
+let capture = null;                                             // action currently waiting for a key to be chosen
+function updateKeys() {
   for (const a of ACTIONS) {
-    $("k" + cap(a)).textContent = nomTouche(touches[a]);
+    $("k" + cap(a)).textContent = nameKey(keys[a]);
     $("c" + cap(a)).textContent = capture === a ? "Press a key…" : "Change…";
   }
-  $("bPlus").title = "Harder (key: " + nomTouche(touches.plus) + ")"; $("bMoins").title = "Easier (key: " + nomTouche(touches.moins) + ")";
+  $("bPlus").title = "Harder (key: " + nameKey(keys.plus) + ")"; $("bMinus").title = "Easier (key: " + nameKey(keys.minus) + ")";
 }
-const LIBELLES = { plus: "harder gear", moins: "easier gear", boost: "boost", frein: "brake", gauche: "joystick left", droite: "joystick right" };
-for (const a of ACTIONS) $("c" + cap(a)).addEventListener("click", () => { capture = capture === a ? null : a; majTouches(); });
+const LABELS = { plus: "harder gear", minus: "easier gear", boost: "boost", brake: "brake", left: "joystick left", right: "joystick right" };
+for (const a of ACTIONS) $("c" + cap(a)).addEventListener("click", () => { capture = capture === a ? null : a; updateKeys(); });
 document.addEventListener("keydown", (e) => {
   if (capture) {
-    if (["Shift", "Control", "Alt", "Meta", "CapsLock", "AltGraph"].includes(e.key)) return;     // on attend la vraie touche
+    if (["Shift", "Control", "Alt", "Meta", "CapsLock", "AltGraph"].includes(e.key)) return;     // waiting for the real key
     e.preventDefault(); e.stopPropagation();
-    if (e.key === "Escape") { capture = null; majTouches(); return; }
+    if (e.key === "Escape") { capture = null; updateKeys(); return; }
     if (["Tab", "Enter", " "].includes(e.key)) { info("This key is already used to navigate the page: pick another one."); return; }
-    if (ACTIONS.some((a) => a !== capture && minuscule(e.key) === minuscule(touches[a]))) { info("This key is already used by another setting."); return; }
-    touches[capture] = e.key; memo.ecrire("touche." + capture, e.key);
-    log("Key “" + LIBELLES[capture] + " » : " + nomTouche(e.key) + ".");
-    capture = null; info(""); majTouches(); return;
+    if (ACTIONS.some((a) => a !== capture && lowercase(e.key) === lowercase(keys[a]))) { info("This key is already used by another setting."); return; }
+    keys[capture] = e.key; memo.write("key." + capture, e.key);
+    log("Key “" + LABELS[capture] + "” : " + nameKey(e.key) + ".");
+    capture = null; info(""); updateKeys(); return;
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const t = e.target;
-  if (t && /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) return;      // ne pas voler les flèches d'un champ
-  if (arcadeOuverte && Entrees.TOUCHES[e.key]) return;                // borne ouverte : flèches, Entrée, Espace, X, Z, Retour arrière, Échap vont aux jeux
-  const k = minuscule(e.key);
-  const action = ACTIONS.find((a) => k === minuscule(touches[a]));
+  if (t && /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) return;      // do not steal the arrow keys from a field
+  if (arcadeOpen && Inputs.KEYS[e.key]) return;                // cabinet open: arrows, Enter, Space, X, Z, Backspace, Esc go to the games
+  const k = lowercase(e.key);
+  const action = ACTIONS.find((a) => k === lowercase(keys[a]));
   if (!action) return;
   e.preventDefault();
   if (e.repeat) return;
-  if (action === "plus") changerRapport(+1, "keyboard");
-  else if (action === "moins") changerRapport(-1, "keyboard");
-  else if (action === "boost") { arcadeHaut(true); lancerBoost("keyboard"); }
-  else if (action === "frein") tenirFrein(true);
-  else arcadeJoystick(action === "gauche" ? -1 : 1);                 // changer de file : pas encore d'action, seulement le halo
+  if (action === "plus") changeGear(+1, "keyboard");
+  else if (action === "minus") changeGear(-1, "keyboard");
+  else if (action === "boost") { arcadeUp(true); launchBoost("keyboard"); }
+  else if (action === "brake") holdBrake(true);
+  else arcadeJoystick(action === "left" ? -1 : 1);                 // changing lanes: no action yet, only the halo
 }, true);
 document.addEventListener("keyup", (e) => {
-  const k = minuscule(e.key);
-  if (k === minuscule(touches.frein)) tenirFrein(false);
-  if (k === minuscule(touches.boost)) arcadeHaut(false);
-  if (k === minuscule(touches.gauche) || k === minuscule(touches.droite)) arcadeJoystick(0);
+  const k = lowercase(e.key);
+  if (k === lowercase(keys.brake)) holdBrake(false);
+  if (k === lowercase(keys.boost)) arcadeUp(false);
+  if (k === lowercase(keys.left) || k === lowercase(keys.right)) arcadeJoystick(0);
 });
 document.addEventListener("change", (e) => { if (e.target.tagName === "SELECT") e.target.blur(); });
-document.addEventListener("click", (e) => { const b = e.target.closest && e.target.closest("button"); if (b) b.blur(); });          // après un clic, le clavier revient aux flèches (jeux, rapports)   // rendre les flèches au rapport
-Click.crochets.refuser = (d) => !!(BLE.TR.device && BLE.TR.device.id === d.id);
-Click.crochets.plus = () => changerRapport(+1, "Click");
-Click.crochets.moins = () => changerRapport(-1, "Click");
-majRapport(); majTouches(); majBoost();
+document.addEventListener("click", (e) => { const b = e.target.closest && e.target.closest("button"); if (b) b.blur(); });          // after a click, the keyboard goes back to the arrows (games, gears)   // give the arrows back to the gears
+Click.hooks.refuse = (d) => !!(BLE.TR.device && BLE.TR.device.id === d.id);
+Click.hooks.plus = () => changeGear(+1, "Click");
+Click.hooks.minus = () => changeGear(-1, "Click");
+updateGear(); updateKeys(); updateBoost();
 
-// ---------------- enregistrement de la sortie et export .tcx ----------------
-// Une mesure par seconde, seulement avec un vrai trainer connecté, et seulement quand on pédale
-// ou que la séance tourne (comme Zwift, le temps d'une séance continue si on s'arrête de pédaler).
-const CLE_SORTIE = "sortie";
-function enregistrer(maintenant) {
-  if (!BLE.TR.connecte) return;
-  const actif = lecteur.etat === "en cours" || entree.puissance > 0 || entree.cadence > 0;
-  if (!actif) return;
+// ---------------- ride recording and .tcx export ----------------
+// One sample per second, only with a real trainer connected, and only when pedaling
+// or while the workout runs (like Zwift, workout time keeps going if you stop pedaling).
+const KEY_RIDE = "ride";
+function record(now) {
+  if (!BLE.TR.connect) return;
+  const active = player.state === "running" || input.power > 0 || input.cadence > 0;
+  if (!active) return;
   const sec = Math.floor(Date.now() / 1000);
-  if (sec === derniereSecondeEnr) return;
-  derniereSecondeEnr = sec;
-  if (!sortie.points.length) sortie.seance = lecteur.seance && lecteur.etat === "en cours" ? lecteur.seance.nom : "";
-  sortie.ajouter(Date.now(), entree.puissance, entree.cadence, entree.fc, etat.d, etat.v);
-  if (sortie.points.length % 30 === 1) sauverSortie();
-  majSortie();
+  if (sec === lastSecondRec) return;
+  lastSecondRec = sec;
+  if (!ride.points.length) ride.workout = player.workout && player.state === "running" ? player.workout.name : "";
+  ride.add(Date.now(), input.power, input.cadence, input.fc, state.d, state.v);
+  if (ride.points.length % 30 === 1) saveRide();
+  updateRide();
 }
-function sauverSortie() { if (sortie.points.length) memo.ecrire(CLE_SORTIE, sortie.serialiser()); else memo.ecrire(CLE_SORTIE, ""); }
-function majSortie() {
-  const st = sortie.stats(), n = st.n;
-  const texte = n ? "Ride: " + mmss(st.secondes) + " · " + (st.distance / 1000).toFixed(1) + " km · " + Math.round(st.wMoy) + " W avg." : "Ride: nothing recorded";
-  if ($("etatSortie").textContent !== texte) $("etatSortie").textContent = texte;
-  $("bTcx").disabled = n < 5; $("bFit").disabled = n < 5; $("bCopier").disabled = n < 5;
-  const tt = n >= 5 ? "Title: " + texteSortie().replace("\n", "\nDescription: ") : "";
-  if ($("texteSortie").textContent !== tt) { $("texteSortie").textContent = tt.replace("\nDescription", "  ·  Description"); $("texteSortie").title = tt; $("texteSortie").hidden = !tt; } $("bNouvelle").disabled = n === 0;
+function saveRide() { if (ride.points.length) memo.write(KEY_RIDE, ride.serialize()); else memo.write(KEY_RIDE, ""); }
+function updateRide() {
+  const st = ride.stats(), n = st.n;
+  const text = n ? "Ride: " + mmss(st.seconds) + " · " + (st.distance / 1000).toFixed(1) + " km · " + Math.round(st.wAvg) + " W avg." : "Ride: nothing recorded";
+  if ($("stateRide").textContent !== text) $("stateRide").textContent = text;
+  $("bTcx").disabled = n < 5; $("bFit").disabled = n < 5; $("bCopy").disabled = n < 5;
+  const tt = n >= 5 ? "Title: " + textRide().replace("\n", "\nDescription: ") : "";
+  if ($("textRide").textContent !== tt) { $("textRide").textContent = tt.replace("\nDescription", "  ·  Description"); $("textRide").title = tt; $("textRide").hidden = !tt; } $("bNew").disabled = n === 0;
 }
-function nomFichier(ext) {
-  const d = new Date(sortie.points[0][0]), z = (x) => String(x).padStart(2, "0");
+function nameFile(ext) {
+  const d = new Date(ride.points[0][0]), z = (x) => String(x).padStart(2, "0");
   return "micro-rider-" + d.getFullYear() + "-" + z(d.getMonth() + 1) + "-" + z(d.getDate()) + "-" + z(d.getHours()) + z(d.getMinutes()) + "." + ext;
 }
-function telecharger(ext, contenu, type) {
+function download(ext, content, type) {
   try {
-    const url = URL.createObjectURL(new Blob([contenu()], { type }));
-    const a = document.createElement("a"); a.href = url; a.download = nomFichier(ext); document.body.append(a); a.click(); a.remove();
+    const url = URL.createObjectURL(new Blob([content()], { type }));
+    const a = document.createElement("a"); a.href = url; a.download = nameFile(ext); document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
-    log("Ride exported: " + a.download + " (" + sortie.points.length + " samples).");
+    log("Ride exported: " + a.download + " (" + ride.points.length + " samples).");
   } catch (e) { info("⚠ Export failed: " + e.message); log("⚠ export ." + ext + " : " + e.message); }
 }
-$("bTcx").addEventListener("click", () => telecharger("tcx", () => sortie.tcx(appareils()), "application/vnd.garmin.tcx+xml"));
-// .fit : porte le sous-sport « activité virtuelle » (Strava classe en « Vélo virtuel ») ; liste les capteurs connectés.
-const nom = (x) => (x.connecte && x.device && x.device.name) || "";
-const appareils = () => ({ trainer: nom(BLE.TR), click: nom(Click.CK), fc: nom(BLE.FC), cad: nom(BLE.CAD) });
-const nomsAppareils = () => { const a = appareils(); return [a.trainer, a.click, a.fc, a.cad].filter(Boolean); };
-// Titre + description proposés pour Strava (qui ne les lit pas dans le fichier) : affichés, et copiés par le bouton dédié.
-const texteSortie = () => Sortie.titre(sortie) + "\n" + Sortie.description(appareils());
-let retourCopie = null;
-$("bCopier").addEventListener("click", async () => {
-  const b = $("bCopier"), txt = texteSortie();
+$("bTcx").addEventListener("click", () => download("tcx", () => ride.tcx(devices()), "application/vnd.garmin.tcx+xml"));
+// .fit: carries the "virtual activity" sub-sport (Strava files it as "Virtual Ride"); lists the connected sensors.
+const name = (x) => (x.connect && x.device && x.device.name) || "";
+const devices = () => ({ trainer: name(BLE.TR), click: name(Click.CK), fc: name(BLE.FC), cad: name(BLE.CAD) });
+const namesDevices = () => { const a = devices(); return [a.trainer, a.click, a.fc, a.cad].filter(Boolean); };
+// Title + description suggested for Strava (which does not read them from the file): displayed, and copied by the dedicated button.
+const textRide = () => Ride.title(ride) + "\n" + Ride.description(devices());
+let backCopy = null;
+$("bCopy").addEventListener("click", async () => {
+  const b = $("bCopy"), txt = textRide();
   let ok = false;
   try { await navigator.clipboard.writeText(txt); ok = true; } catch (e) { log("⚠ clipboard denied: " + e.message); }
   b.textContent = ok ? "Copied ✓" : "Copy failed: select the text";
   if (ok) log("Title and description copied: " + txt.replace("\n", " — "));
-  clearTimeout(retourCopie); retourCopie = setTimeout(() => { b.textContent = "Copy title + description"; }, 2500);
+  clearTimeout(backCopy); backCopy = setTimeout(() => { b.textContent = "Copy title + description"; }, 2500);
 });
-$("bFit").addEventListener("click", () => telecharger("fit", () => Fit.versFit(sortie, nomsAppareils(), Sortie.titre(sortie)), "application/octet-stream"));
-$("bNouvelle").addEventListener("click", () => {
-  const b = $("bNouvelle");
-  if (confirmeNouvelle === null) {                                   // premier clic : demande confirmation, sans fenêtre
-    b.textContent = "Erase? Confirm"; confirmeNouvelle = setTimeout(() => { confirmeNouvelle = null; b.textContent = "New ride"; }, 4000);
+$("bFit").addEventListener("click", () => download("fit", () => Fit.towardFit(ride, namesDevices(), Ride.title(ride)), "application/octet-stream"));
+$("bNew").addEventListener("click", () => {
+  const b = $("bNew");
+  if (confirmNew === null) {                                   // first click: asks for confirmation, without a dialog
+    b.textContent = "Erase? Confirm"; confirmNew = setTimeout(() => { confirmNew = null; b.textContent = "New ride"; }, 4000);
     return;
   }
-  clearTimeout(confirmeNouvelle); confirmeNouvelle = null; b.textContent = "New ride";
-  sortie.vider(); sauverSortie(); log("Ride erased."); majSortie();
+  clearTimeout(confirmNew); confirmNew = null; b.textContent = "New ride";
+  ride.clear(); saveRide(); log("Ride erased."); updateRide();
 });
-window.addEventListener("pagehide", sauverSortie);
-const sortieSauvee = Sortie.restaurer(memo.lire(CLE_SORTIE, ""));
-if (sortieSauvee && sortieSauvee.points.length) {
-  sortie = sortieSauvee; log("Previous ride recovered: " + sortie.points.length + " samples (“Download .tcx” or “New ride”).");
+window.addEventListener("pagehide", saveRide);
+const rideSaved = Ride.restore(memo.read(KEY_RIDE, ""));
+if (rideSaved && rideSaved.points.length) {
+  ride = rideSaved; log("Previous ride recovered: " + ride.points.length + " samples (“Download .tcx” or “New ride”).");
 }
-majSortie();
+updateRide();
 
-// ---------------- le tick : lecture des entrées, physique, séance, commandes ----------------
-let dernierTick = performance.now();
+// ---------------- the tick: reading inputs, physics, workout, controls ----------------
+let lastTick = performance.now();
 function tick() {
-  const maintenant = performance.now();
-  const dt = Math.min((maintenant - dernierTick) / 1000, 5);       // plafond : sortie de veille, pas de grand saut
-  dernierTick = maintenant;
+  const now = performance.now();
+  const dt = Math.min((now - lastTick) / 1000, 5);       // cap: wake from sleep, no big jump
+  lastTick = now;
 
-  const r = BLE.lire(maintenant);
-  const c = lecteur.etat === "en cours" ? Noyau.cibleA(lecteur.seance, lecteur.t) : null;
-  entree.puissance = r.puissance !== undefined ? r.puissance : (sim.suivreCible && c && !c.libre ? c.w : sim.puissance);
-  entree.cadence = r.cadence !== undefined ? r.cadence : sim.cadence;
-  entree.fc = r.fc !== undefined ? r.fc : sim.fc;
+  const r = BLE.read(now);
+  const c = player.state === "running" ? Core.targetA(player.workout, player.t) : null;
+  input.power = r.power !== undefined ? r.power : (sim.followTarget && c && !c.free ? c.w : sim.power);
+  input.cadence = r.cadence !== undefined ? r.cadence : sim.cadence;
+  input.fc = r.fc !== undefined ? r.fc : sim.fc;
 
-  enregistrer(maintenant);
-  const pente = Noyau.penteDuRapport(rapport), cons = lecteur.consigne(pente);
-  const pedale = entree.puissance >= 5 || entree.cadence >= 5;
-  Noyau.avancer(etat, entree.puissance, cons.mode === "libre" ? cons.pente : 0, dt, pedale, frein);
-  majBoost();
-  lecteur.avancer(dt);
-  if (lecteur.etat === "en cours") {                              // trace de la puissance réelle, une fois par seconde
-    const s = Math.floor(lecteur.t);
-    if (s !== derniereSeconde) { derniereSeconde = s; historique.push({ t: lecteur.t, w: entree.puissance, c: entree.cadence, f: entree.fc }); }
+  record(now);
+  const slope = Core.slopeDuGear(gear), cons = player.setpoint(slope);
+  const pedaling = input.power >= 5 || input.cadence >= 5;
+  Core.advance(state, input.power, cons.mode === "free" ? cons.slope : 0, dt, pedaling, brake);
+  updateBoost();
+  player.advance(dt);
+  if (player.state === "finished") { if (finishedLe === null) finishedLe = performance.now(); else if (!captureTentee && performance.now() - finishedLe > 3500) takeCapture(); }
+  else { finishedLe = null; captureTentee = false; }
+  if (player.state === "running") {                              // trace of the real power, once per second
+    const s = Math.floor(player.t);
+    if (s !== lastSecond) { lastSecond = s; history.push({ t: player.t, w: input.power, c: input.cadence, f: input.fc }); }
   }
-  const consigne = lecteur.consigne(pente);
-  if (consigne.mode === "erg") consigne.w = cibleAjustee(consigne.w);
-  BLE.majConsigne(consigne, maintenant);
-  if (consigneErg !== (consigne.mode === "erg")) { consigneErg = consigne.mode === "erg"; majRapport(); }
-  majTextes();
+  const sFree = Math.floor(Date.now() / 1000);
+  if (sFree !== lastSecFree) {
+    lastSecFree = sFree;
+    historyFree.push({ ts: Date.now(), w: input.power, c: input.cadence, f: input.fc, v: Core.speedVirtual(state) * 3.6 });
+    if (historyFree.length > 900) historyFree.splice(0, historyFree.length - 900);
+  }
+  const setpoint = player.setpoint(slope);
+  if (setpoint.mode === "erg") setpoint.w = targetAdjusted(setpoint.w);
+  BLE.updateSetpoint(setpoint, now);
+  if (setpointErg !== (setpoint.mode === "erg")) { setpointErg = setpoint.mode === "erg"; updateGear(); }
+  updateTexts();
 }
 
-// ---------------- affichage ----------------
-// Le calcul ne tourne que 5 fois par seconde : entre deux ticks, on prolonge la distance avec la vitesse
-// pour que le décor avance à chaque image (sinon il avance par à-coups). Jamais de retour en arrière.
-// La distance « de décor » = distance réelle × (1 + coefficient de défilement) : le décor peut aller plus vite que
-// la vitesse affichée si l'impression de vitesse est trop faible. Elle est cumulée par morceaux, pour que changer le
-// coefficient en route ne fasse sauter ni reculer le décor.
-let dAff = 0, dBase = 0, coefDefil = 0;
-function distanceAffichee(maintenant) {
-  const d = etat.d + etat.bonusD + Noyau.vitesseVirtuelle(etat) * Math.min(0.5, Math.max(0, (maintenant - dernierTick) / 1000));
-  if (d > dBase) { dAff += (d - dBase) * (1 + coefDefil / 100); dBase = d; }
-  return dAff;
+// ---------------- display ----------------
+// The computation only runs 5 times per second: between two ticks, the distance is extended using the speed
+// so that the scenery moves on every frame (otherwise it moves in jerks). Never backwards.
+// The "scenery" distance = real distance × (1 + scrolling coefficient): the scenery can go faster than
+// the displayed speed if the feeling of speed is too weak. It is accumulated piece by piece, so that changing the
+// coefficient on the fly makes the scenery neither jump nor go backwards.
+let dDisp = 0, dBase = 0, coefScroll = 0;
+function distanceDisplayed(now) {
+  const d = state.d + state.bonusD + Core.speedVirtual(state) * Math.min(0.5, Math.max(0, (now - lastTick) / 1000));
+  if (d > dBase) { dDisp += (d - dBase) * (1 + coefScroll / 100); dBase = d; }
+  return dDisp;
 }
-// Le Hub met plusieurs tours de pédale à détecter la cadence : dès que la puissance dépasse 0, le cycliste dessiné
-// pédale au moins à la cadence d'animation minimale, pour que le vélo ne roule pas jambes immobiles.
+// The Hub takes several pedal turns to detect cadence: as soon as power exceeds 0, the drawn cyclist
+// pedals at least at the minimum animation cadence, so that the bike does not roll with motionless legs.
 const CADENCE_ANIM_MINI = 30;
-function cadenceAnimee() {
-  if (entree.cadence >= 5) return entree.cadence;
-  return entree.puissance >= 5 ? CADENCE_ANIM_MINI : 0;
+function cadenceAnimated() {
+  if (input.cadence >= 5) return input.cadence;
+  return input.power >= 5 ? CADENCE_ANIM_MINI : 0;
 }
-function valeurs() {
-  const tc = (lecteur.etat === "en cours" || lecteur.etat === "pause") && lecteur.seance ? Noyau.cibleA(lecteur.seance, lecteur.t) : null;
-  return { puissance: entree.puissance, cadence: entree.cadence, cadenceAnim: cadenceAnimee(), fc: entree.fc, vitesseKmh: Noyau.vitesseVirtuelle(etat) * 3.6, distance: distanceAffichee(performance.now()),
-           surface, cyclistes, voiture, zoomPart, lecteur, historique, fcMax: fcMax(), cible: tc && !tc.libre ? cibleAjustee(tc.w) : null, ajustErg,
-           rapport, rapportActif: !consigneErg, frein, boost: Noyau.etatBoost(etat) };
+function values() {
+  const tc = (player.state === "running" || player.state === "pause") && player.workout ? Core.targetA(player.workout, player.t) : null;
+  return { power: input.power, cadence: input.cadence, cadenceAnim: cadenceAnimated(), fc: input.fc, speedKmh: Core.speedVirtual(state) * 3.6, distance: distanceDisplayed(performance.now()),
+           surface, cyclists, car, zoomPart, player, history, historyFree, fcMax: fcMax(), target: tc && !tc.free ? targetAdjusted(tc.w) : null, adjustErg,
+           gear, gearActive: !setpointErg, brake, boost: Core.stateBoost(state) };
 }
-function majTextes() {
-  const l = lecteur, b = $("bDemarrer");
-  const libelle = { aucune: "Start", prete: "Start", "en cours": "Pause", pause: "Resume", finie: "Restart" }[l.etat];
-  const ecrire = (el, t) => { if (el.textContent !== t) el.textContent = t; };       // on n'écrit dans la page que si le texte change
-  ecrire(b, libelle); b.disabled = l.etat === "aucune";
-  $("bArreter").disabled = !(l.etat === "en cours" || l.etat === "pause");
-  $("ftp").disabled = l.etat === "en cours" || l.etat === "pause";
-  ecrire($("etatSeance"), l.seance ? ({ prete: "ready", "en cours": "running", pause: "paused", finie: "finished" }[l.etat]) + " · " + mmss(l.t) + " / " + mmss(l.seance.duree) : "no workout");
+// Screenshot (animation + graph: the whole canvas) at the end of a workout, kept in memory until the next one.
+function takeCapture() {
+  captureTentee = true;
+  const nameWorkout = player.workout ? String(player.workout.name || "workout") : "workout", d = new Date(), z = (x) => String(x).padStart(2, "0");
+  const slug = nameWorkout.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "workout";
+  const name = "micro-rider-" + slug + "-" + d.getFullYear() + "-" + z(d.getMonth() + 1) + "-" + z(d.getDate()) + "-" + z(d.getHours()) + z(d.getMinutes()) + ".png";
+  try {
+    $("stroll").toBlob((b) => { if (b) { captureScreen = { blob: b, name }; $("bCapture").disabled = false; log("Screenshot taken at the end of the workout (" + Math.round(b.size / 1024) + " KB)."); } else log("⚠ screenshot: empty image"); }, "image/png");
+  } catch (e) { log("⚠ screenshot: " + e.message); }
 }
-let dernierDessin = performance.now();
-function dessiner(maintenant) {
-  const dt = Math.min((maintenant - dernierDessin) / 1000, 0.25); dernierDessin = maintenant;
-  const S = valeurs();
-  for (const nom in modes) if (modes[nom].pret) modes[nom].obj.maj(dt, S);      // les deux modes suivent, même le masqué
-  if (modes.promenade.pret) modes.promenade.obj.dessiner(S);
-  if (arcadeOuverte && modes.arcade.pret) modes.arcade.obj.dessiner(S);
-  requestAnimationFrame(dessiner);
+$("bCapture").addEventListener("click", () => {
+  if (!captureScreen) return;
+  const url = URL.createObjectURL(captureScreen.blob), a = document.createElement("a"); a.href = url; a.download = captureScreen.name; document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000); log("Screenshot saved: " + captureScreen.name);
+});
+$("bFree").addEventListener("click", () => { resetErg(); player.stop(); history = []; pauseAuto = false; log("Back to free ride."); updateTexts(); });
+
+function updateTexts() {
+  const l = player, b = $("bStart");
+  const label = { none: "Start", ready: "Start", "running": "Pause", pause: "Resume", finished: "Restart" }[l.state];
+  const write = (el, t) => { if (el.textContent !== t) el.textContent = t; };       // only write into the page if the text changes
+  write(b, label); b.disabled = l.state === "none";
+  $("bFree").hidden = !(l.state === "finished" && captureTentee);
+  $("bStop").disabled = !(l.state === "running" || l.state === "pause");
+  $("ftp").disabled = l.state === "running" || l.state === "pause";
+  write($("stateWorkout"), l.workout ? ({ ready: "ready", "running": "running", pause: "paused", finished: "finished" }[l.state]) + " · " + mmss(l.t) + " / " + mmss(l.workout.duration) : "no workout");
+}
+let lastDrawing = performance.now();
+function draw(now) {
+  const dt = Math.min((now - lastDrawing) / 1000, 0.25); lastDrawing = now;
+  const S = values();
+  for (const name in modes) if (modes[name].ready) modes[name].obj.update(dt, S);      // both modes follow, even the hidden one
+  if (modes.stroll.ready) modes.stroll.obj.draw(S);
+  if (arcadeOpen && modes.arcade.ready) modes.arcade.obj.draw(S);
+  requestAnimationFrame(draw);
 }
 
-// ---------------- borne d'arcade ----------------
-// Le bouton 🕹️ ouvre la borne à gauche de l'animation (menu des jeux, veille avec les « mondes »). La promenade est toujours là.
-async function ouvrirBorne(ouvrir) {
-  arcadeOuverte = !!ouvrir; memo.ecrire("borne.ouverte", ouvrir ? "1" : "0");
-  $("bBorne").setAttribute("aria-pressed", String(arcadeOuverte)); $("colBorne").hidden = !arcadeOuverte;
-  if (borneJeux) borneJeux.activer(arcadeOuverte);
-  if (arcadeOuverte && !entrees && borneJeux) entrees = Entrees.creer(document, (a) => { borneJeux.action(a); if (modes.arcade.pret) modes.arcade.obj.animerAction(a); }, { echap: "quitter" });
-  if (!arcadeOuverte && entrees) { entrees.arreter(); entrees = null; }
-  if (arcadeOuverte) info("Cabinet open: arrows and Enter drive the games (Boost and Brake: bar buttons).");
-  else if ($("info").textContent.startsWith("Borne ouverte")) info("");
-  ajusterTaille();
-  if (arcadeOuverte) await chargerMode("arcade");
+// ---------------- arcade cabinet ----------------
+// The 🕹️ button opens the cabinet to the left of the animation (games menu, idle screen with the "worlds"). The stroll is always there.
+async function openCabinet(open) {
+  arcadeOpen = !!open; memo.write("cabinet.open", open ? "1" : "0");
+  $("bCabinet").setAttribute("aria-pressed", String(arcadeOpen)); $("colCabinet").hidden = !arcadeOpen;
+  if (cabinetGames) cabinetGames.enable(arcadeOpen);
+  if (arcadeOpen && !inputs && cabinetGames) inputs = Inputs.create(document, (a) => { cabinetGames.action(a); if (modes.arcade.ready) modes.arcade.obj.animateAction(a); }, { esc: "quit" });
+  if (!arcadeOpen && inputs) { inputs.stop(); inputs = null; }
+  if (arcadeOpen) info("Cabinet open: arrows and Enter drive the games (Boost and Brake: bar buttons).");
+  else if ($("info").textContent.startsWith("Cabinet open")) info("");
+  adjustSize();
+  if (arcadeOpen) await loadMode("arcade");
 }
-async function chargerMode(nom) {
-  const m = modes[nom];
-  if (m.pret || m.charge) return;
-  m.charge = true; info("Loading images…");
-  try { await m.obj.charger(); m.pret = true; info(arcadeOuverte && nom === "arcade" ? "Cabinet open: arrows and Enter drive the games (Boost and Brake: bar buttons)." : ""); log("Loaded: " + nom + "."); }
-  catch (e) { m.charge = false; info("⚠ " + e.message + " (the art folder must sit next to the code folder)"); log("⚠ loading " + nom + " : " + e.message); }
+async function loadMode(name) {
+  const m = modes[name];
+  if (m.ready || m.loaded) return;
+  m.loaded = true; info("Loading images…");
+  try { await m.obj.load(); m.ready = true; info(arcadeOpen && name === "arcade" ? "Cabinet open: arrows and Enter drive the games (Boost and Brake: bar buttons)." : ""); log("Loaded: " + name + "."); }
+  catch (e) { m.loaded = false; info("⚠ " + e.message + " (the art folder must sit next to the code folder)"); log("⚠ loading " + name + " : " + e.message); }
 }
-function majBascule(v) {
-  $("bascule").setAttribute("aria-checked", String(v === "jeu"));
-  $("libelleVue").innerHTML = v === "jeu" ? "Large<small>screen</small>" : "Small<small>screen</small>";
+function updateToggle(v) {
+  $("toggle").setAttribute("aria-checked", String(v === "game"));
+  $("labelView").innerHTML = v === "game" ? "Large<small>screen</small>" : "Small<small>screen</small>";
 }
-function remplir(select, items, valeur) {
-  select.innerHTML = ""; for (const [id, nom] of items) { const o = document.createElement("option"); o.value = id; o.textContent = nom; select.append(o); }
-  select.value = valeur;
+function fill(select, items, value) {
+  select.innerHTML = ""; for (const [id, name] of items) { const o = document.createElement("option"); o.value = id; o.textContent = name; select.append(o); }
+  select.value = value;
 }
-// ---------------- sons (art/sons) ----------------
-const sons = Sons.creer({ base: ART + "sons/", memo, log });
-function initSons() {
-  const activer = () => sons.activer();                                      // Chrome n'autorise le son qu'après un geste
-  document.addEventListener("pointerdown", activer); document.addEventListener("keydown", activer);
-  for (const [nom, id] of [["pedalage", "volPedalage"], ["rouelibre", "volRouelibre"], ["oiseaux", "volOiseaux"], ["voiture", "volVoiture"], ["jeux", "volJeux"]]) {
-    $(id).value = String(Math.round(sons.volume(nom) * 100));
-    $(id).addEventListener("input", (e) => sons.fixerVolume(nom, Number(e.target.value) / 100));
+// ---------------- sounds (art/sons) ----------------
+const sounds = Sounds.create({ base: ART + "sons/", memo, log });
+function initSounds() {
+  const enable = () => sounds.enable();                                      // Chrome only allows sound after a gesture
+  document.addEventListener("pointerdown", enable); document.addEventListener("keydown", enable);
+  for (const [name, id] of [["pedaling", "volumePedaling"], ["freewheel", "volumeFreewheel"], ["birds", "volumeBirds"], ["car", "volumeCar"], ["games", "volumeGames"]]) {
+    $(id).value = String(Math.round(sounds.volume(name) * 100));
+    $(id).addEventListener("input", (e) => sounds.setVolume(name, Number(e.target.value) / 100));
   }
-  $("volGeneral").value = String(Math.round(sons.general() * 100));
-  $("volGeneral").addEventListener("input", (e) => sons.fixerGeneral(Number(e.target.value) / 100));
-  const majMuet = () => { $("volGeneral").style.opacity = sons.muet() ? "0.4" : ""; $("bMuet").textContent = sons.muet() ? "🔇" : "🔊"; $("bMuet").setAttribute("aria-pressed", String(sons.muet())); };
-  $("bMuet").addEventListener("click", () => { sons.fixerMuet(!sons.muet()); majMuet(); }); majMuet();
-  setInterval(() => { const S = valeurs(); sons.maj(0.1, { cadence: S.cadenceAnim, vitesseKmh: S.vitesseKmh }); }, 100);   // indépendant de l'affichage
+  $("volumeGeneral").value = String(Math.round(sounds.general() * 100));
+  $("volumeGeneral").addEventListener("input", (e) => sounds.setGeneral(Number(e.target.value) / 100));
+  const updateMute = () => { $("volumeGeneral").style.opacity = sounds.mute() ? "0.4" : ""; $("bMute").textContent = sounds.mute() ? "🔇" : "🔊"; $("bMute").setAttribute("aria-pressed", String(sounds.mute())); };
+  $("bMute").addEventListener("click", () => { sounds.setMute(!sounds.mute()); updateMute(); }); updateMute();
+  setInterval(() => { const S = values(); sounds.update(0.1, { cadence: S.cadenceAnim, speedKmh: S.speedKmh }); }, 100);   // independent of the display
 }
-// Réglages repliables : la barre du haut ne garde que l'essentiel (séance, rapport, frein, boost) ; le reste s'ouvre à la demande.
-function initReglages() {
-  const maj = (ouvert) => { $("reglages").hidden = !ouvert; $("bReglages").setAttribute("aria-expanded", String(ouvert)); $("bReglages").textContent = ouvert ? "Settings ▴" : "Settings ▾"; ajusterTaille(); };
-  maj(memo.lire("reglages", "0") === "1");
-  $("bReglages").addEventListener("click", () => { const ouvert = $("reglages").hidden; memo.ecrire("reglages", ouvert ? "1" : "0"); maj(ouvert); });
+// Collapsible settings: the top bar keeps only the essentials (workout, gear, brake, boost); the rest opens on demand.
+function initSettings() {
+  const update = (open) => { $("settings").hidden = !open; $("bSettings").setAttribute("aria-expanded", String(open)); $("bSettings").textContent = open ? "Settings ▴" : "Settings ▾"; adjustSize(); };
+  update(memo.read("settings", "0") === "1");
+  $("bSettings").addEventListener("click", () => { const open = $("settings").hidden; memo.write("settings", open ? "1" : "0"); update(open); });
 }
-// Zoom du graphique de séance : part de la largeur occupée par la zone zoomée ; curseur + raccourcis 1/3, 1/2, 70 % (réglage à affiner).
+// Workout graph zoom: share of the width taken by the zoomed area; slider + shortcuts 1/3, 1/2, 70 % (to be fine-tuned).
 function initZoom() {
-  const maj = (v, memoriser) => { zoomPart = Math.max(0, Math.min(0.8, v / 100)); $("zoom").value = String(Math.round(zoomPart * 100)); $("zoomVal").textContent = Math.round(zoomPart * 100) + " %"; if (memoriser) memo.ecrire("zoom", String(Math.round(zoomPart * 100))); };
-  maj(Number(memo.lire("zoom", "50")), false);
-  $("zoom").addEventListener("input", (e) => maj(Number(e.target.value), true));
-  document.querySelectorAll("[data-zoom]").forEach((b) => b.addEventListener("click", () => maj(Number(b.dataset.zoom), true)));
+  const update = (v, remember) => { zoomPart = Math.max(0, Math.min(0.8, v / 100)); $("zoom").value = String(Math.round(zoomPart * 100)); $("zoomVal").textContent = Math.round(zoomPart * 100) + " %"; if (remember) memo.write("zoom", String(Math.round(zoomPart * 100))); };
+  update(Number(memo.read("zoom", "50")), false);
+  $("zoom").addEventListener("input", (e) => update(Number(e.target.value), true));
+  document.querySelectorAll("[data-zoom]").forEach((b) => b.addEventListener("click", () => update(Number(b.dataset.zoom), true)));
 }
-// Plein écran : toute la page ; l'animation se redimensionne seule (ResizeObserver).
-function initPleinEcran() {
-  const b = $("bPleinEcran");
+// Full screen: the whole page; the animation resizes by itself (ResizeObserver).
+function initFullScreen() {
+  const b = $("bFullScreen");
   if (!document.documentElement.requestFullscreen) { b.hidden = true; return; }
-  const maj = () => { const plein = !!document.fullscreenElement; b.textContent = plein ? "⤡ Exit" : "⤢ Full screen"; b.setAttribute("aria-pressed", String(plein)); };
+  const update = () => { const full = !!document.fullscreenElement; b.textContent = full ? "⤡ Exit" : "⤢ Full screen"; b.setAttribute("aria-pressed", String(full)); };
   b.addEventListener("click", () => { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch((e) => log("Full screen denied: " + e.message)); });
-  document.addEventListener("fullscreenchange", () => { maj(); ajusterTaille(); }); maj();
+  document.addEventListener("fullscreenchange", () => { update(); adjustSize(); }); update();
 }
 function initModes() {
-  modes.promenade = { obj: ModePromenade.creer($("promenade"), { surOiseaux: () => { if (modeNom === "promenade") sons.jouer("oiseaux"); }, surVoiture: () => { if (modeNom === "promenade") sons.jouer("voiture"); }, surVoiturePause: (p) => sons.pauseVoiture(p) }), pret: false, charge: false };
-  initSons(); initReglages(); initZoom(); initPleinEcran();
-  modes.arcade = { obj: ModeArcade.creer($("arcade")), pret: false, charge: false };
-  surface = memo.lire("surface", "asphalte");
-  if (!ModePromenade.SURFACES.some((s) => s[0] === surface)) surface = "asphalte";
-  remplir($("surface"), ModePromenade.SURFACES, surface);
-  $("surface").addEventListener("change", (e) => { surface = e.target.value; memo.ecrire("surface", surface); });
-  cyclistes = memo.lire("cyclistes", "garcon"); if (!ModePromenade.CYCLISTES_LISTE.some((c) => c[0] === cyclistes)) cyclistes = "garcon";
-  remplir($("cyclistes"), ModePromenade.CYCLISTES_LISTE, cyclistes);
-  $("cyclistes").addEventListener("change", (e) => { cyclistes = e.target.value; memo.ecrire("cyclistes", cyclistes); });
-  voiture = memo.lire("voiture", "rare"); if (!ModePromenade.FREQUENCES_LISTE.some((c) => c[0] === voiture)) voiture = "rare";
-  remplir($("voiture"), ModePromenade.FREQUENCES_LISTE, voiture);
-  $("voiture").addEventListener("change", (e) => { voiture = e.target.value; memo.ecrire("voiture", voiture); });
-  $("bVoiture").addEventListener("click", () => { if (modes.promenade.pret) modes.promenade.obj.lancerVoiture(); });
-  const c0 = Number(memo.lire("defilement", "0"));
-  coefDefil = [0, 20, 40, 60, 80, 100].includes(c0) ? c0 : 0; $("defilement").value = String(coefDefil);
-  $("defilement").addEventListener("change", (e) => { coefDefil = Number(e.target.value); memo.ecrire("defilement", e.target.value); log("Scenery scrolling: " + (coefDefil ? "+" + coefDefil + " %" : "base") + "."); });
+  modes.stroll = { obj: ModeStroll.create($("stroll"), { onBirds: () => { if (modeName === "stroll") sounds.play("birds"); }, onCar: () => { if (modeName === "stroll") sounds.play("car"); }, onCarPause: (p) => sounds.pauseCar(p) }), ready: false, loaded: false };
+  initSounds(); initSettings(); initZoom(); initFullScreen();
+  modes.arcade = { obj: ModeArcade.create($("arcade")), ready: false, loaded: false };
+  surface = memo.read("surface", "asphalt");
+  if (!ModeStroll.SURFACES.some((s) => s[0] === surface)) surface = "asphalt";
+  fill($("surface"), ModeStroll.SURFACES, surface);
+  $("surface").addEventListener("change", (e) => { surface = e.target.value; memo.write("surface", surface); });
+  cyclists = memo.read("cyclists", "boy"); if (!ModeStroll.CYCLISTS_LIST.some((c) => c[0] === cyclists)) cyclists = "boy";
+  fill($("cyclists"), ModeStroll.CYCLISTS_LIST, cyclists);
+  $("cyclists").addEventListener("change", (e) => { cyclists = e.target.value; memo.write("cyclists", cyclists); });
+  car = memo.read("car", "rare"); if (!ModeStroll.FREQUENCIES_LIST.some((c) => c[0] === car)) car = "rare";
+  fill($("car"), ModeStroll.FREQUENCIES_LIST, car);
+  $("car").addEventListener("change", (e) => { car = e.target.value; memo.write("car", car); });
+  $("bCar").addEventListener("click", () => { if (modes.stroll.ready) modes.stroll.obj.launchCar(); });
+  const c0 = Number(memo.read("scrolling", "0"));
+  coefScroll = [0, 20, 40, 60, 80, 100].includes(c0) ? c0 : 0; $("scrolling").value = String(coefScroll);
+  $("scrolling").addEventListener("change", (e) => { coefScroll = Number(e.target.value); memo.write("scrolling", e.target.value); log("Scenery scrolling: " + (coefScroll ? "+" + coefScroll + " %" : "base") + "."); });
   const a = modes.arcade.obj;
-  remplir($("borne"), a.bornes().map((b) => [b.id, b.nom]), a.borneId());
-  remplir($("monde"), a.mondes().map((x) => [x.id, x.nom]), a.mondeId());
-  const b0 = memo.lire("borne", a.borneId()), m0 = memo.lire("monde", a.mondeId());
-  if (a.bornes().some((b) => b.id === b0)) { a.choisirBorne(b0); $("borne").value = b0; }
-  if (a.mondes().some((m) => m.id === m0)) { a.choisirMonde(m0); $("monde").value = m0; }
-  $("borne").addEventListener("change", (e) => { a.choisirBorne(e.target.value); memo.ecrire("borne", e.target.value); });
-  const v0 = memo.lire("vue", "menu") === "jeu" ? "jeu" : "menu";
-  a.choisirVue(v0); majBascule(v0);
-  $("bascule").addEventListener("click", () => { const v = a.vue() === "jeu" ? "menu" : "jeu"; a.choisirVue(v); majBascule(v); memo.ecrire("vue", v); });
-  $("monde").addEventListener("change", (e) => { a.choisirMonde(e.target.value); memo.ecrire("monde", e.target.value); });
-  const cm0 = memo.lire("commandes", "sprites");
-  $("commandes").value = ["sprites-halos", "sprites", "halos"].includes(cm0) ? cm0 : "sprites"; a.reglerCommandes($("commandes").value);
-  $("commandes").addEventListener("change", (e) => { a.reglerCommandes(e.target.value); memo.ecrire("commandes", e.target.value); log("Cabinet controls: " + e.target.selectedOptions[0].textContent + "."); });
-  // Menu des jeux sur l'écran de la borne ; les commandes (souris ou doigt sur la borne Années 90 et la console portable) lui envoient des actions :
-  // jaune « − » = b, orange « + » = a, joystick = haut / bas / gauche / droite. Les autres bornes restent décoratives.
-  borneJeux = BorneJeux.creer(a.zoneJeux(), { langue: "en", son: (n) => sons.effet(n), inactiviteMs: Number(memo.lire("borne.veille", "45")) * 1000, diapoMs: Number(memo.lire("borne.diapo", "9")) * 1000, suivant: () => { const l = a.mondes(), i = l.findIndex((m) => m.id === a.mondeId()); a.choisirMonde(l[(i + 1) % l.length].id); $("monde").value = a.mondeId(); },
-    surVeille: (v) => a.afficherJeux(!v), surVue: (v) => { a.choisirVue(v); majBascule(v); memo.ecrire("vue", v); } });
-  const jeu = (act) => borneJeux.action(act);
-  a.actions.moins = () => jeu("b"); a.actions.plus = () => jeu("a"); a.actions.boost = () => jeu("haut"); a.actions.frein = (v) => { if (v) jeu("bas"); };
-  a.actions.gauche = () => jeu("gauche"); a.actions.droite = () => jeu("droite"); a.actions.jeu = jeu;
-  $("bRetourJeux").addEventListener("click", () => borneJeux.quitter());
-  // pastilles : changer l'apparence de la borne
-  const zonePastilles = $("pastilles"), majPastilles = () => zonePastilles.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.borne === a.borneId())));
-  for (const p of a.pastilles()) {
-    const b = document.createElement("button"); b.className = "pastille"; b.dataset.borne = p.id; b.style.background = p.couleur; b.title = p.nom; b.setAttribute("aria-label", p.nom);
-    b.addEventListener("click", () => { a.choisirBorne(p.id); $("borne").value = p.id; memo.ecrire("borne", p.id); });
-    zonePastilles.append(b);
+  fill($("cabinet"), a.cabinets().map((b) => [b.id, b.name]), a.cabinetId());
+  fill($("world"), a.worlds().map((x) => [x.id, x.name]), a.worldId());
+  const b0 = memo.read("cabinet", a.cabinetId()), m0 = memo.read("world", a.worldId());
+  if (a.cabinets().some((b) => b.id === b0)) { a.chooseCabinet(b0); $("cabinet").value = b0; }
+  if (a.worlds().some((m) => m.id === m0)) { a.chooseWorld(m0); $("world").value = m0; }
+  $("cabinet").addEventListener("change", (e) => { a.chooseCabinet(e.target.value); memo.write("cabinet", e.target.value); });
+  const v0 = memo.read("view", "menu") === "game" ? "game" : "menu";
+  a.chooseView(v0); updateToggle(v0);
+  $("toggle").addEventListener("click", () => { const v = a.view() === "game" ? "menu" : "game"; a.chooseView(v); updateToggle(v); memo.write("view", v); });
+  $("world").addEventListener("change", (e) => { a.chooseWorld(e.target.value); memo.write("world", e.target.value); });
+  const cm0 = memo.read("controls", "sprites");
+  $("controls").value = ["sprites-halos", "sprites", "halos"].includes(cm0) ? cm0 : "sprites"; a.setControls($("controls").value);
+  $("controls").addEventListener("change", (e) => { a.setControls(e.target.value); memo.write("controls", e.target.value); log("Cabinet controls: " + e.target.selectedOptions[0].textContent + "."); });
+  // Games menu on the cabinet screen; the controls (mouse or finger on the 90s cabinet and the handheld console) send it actions:
+  // yellow "−" = b, orange "+" = a, joystick = up / down / left / right. The other cabinets stay decorative.
+  cabinetGames = CabinetGames.create(a.zoneGames(), { language: "en", sound: (n) => sounds.effect(n), inactivityMs: Number(memo.read("cabinet.idle", "45")) * 1000, slideMs: Number(memo.read("cabinet.slide", "9")) * 1000, next: () => { const l = a.worlds(), i = l.findIndex((m) => m.id === a.worldId()); a.chooseWorld(l[(i + 1) % l.length].id); $("world").value = a.worldId(); },
+    onIdle: (v) => a.showGames(!v), onView: (v) => { a.chooseView(v); updateToggle(v); memo.write("view", v); } });
+  const game = (act) => cabinetGames.action(act);
+  a.actions.minus = () => game("b"); a.actions.plus = () => game("a"); a.actions.boost = () => game("up"); a.actions.brake = (v) => { if (v) game("down"); };
+  a.actions.left = () => game("left"); a.actions.right = () => game("right"); a.actions.game = game;
+  $("bBackGames").addEventListener("click", () => cabinetGames.quit());
+  // dots: change the look of the cabinet
+  const zoneDots = $("dots"), updateDots = () => zoneDots.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.cabinet === a.cabinetId())));
+  for (const p of a.dots()) {
+    const b = document.createElement("button"); b.className = "dot"; b.dataset.cabinet = p.id; b.style.background = p.color; b.title = p.name; b.setAttribute("aria-label", p.name);
+    b.addEventListener("click", () => { a.chooseCabinet(p.id); $("cabinet").value = p.id; memo.write("cabinet", p.id); });
+    zoneDots.append(b);
   }
-  a.surChangement(() => majPastilles()); majPastilles();
-  $("bBorne").addEventListener("click", () => ouvrirBorne(!arcadeOuverte));
+  a.onChange(() => updateDots()); updateDots();
+  $("bCabinet").addEventListener("click", () => openCabinet(!arcadeOpen));
 }
 
-// ---------------- taille du graphisme ----------------
-// Le graphisme prend toute la hauteur laissée par les commandes : on mesure ce qui est au-dessus (barres d'outils, textes)
-// et on le donne au CSS (--haut), à chaque changement de taille ou de contenu de ces zones.
-function ajusterTaille() {
-  const stage = document.querySelector(".stage"), haut = Math.ceil(stage.getBoundingClientRect().top + window.scrollY + 10);
-  if (haut > 0 && haut !== Number(document.documentElement.dataset.haut)) { document.documentElement.dataset.haut = haut; document.documentElement.style.setProperty("--haut", haut + "px"); }
-  // Borne ouverte : l'animation (principale) et la borne ont la même hauteur h ; la borne (2:3) est plus basse du bandeau de ses boutons.
-  const anim = $("colAnim"), BANDEAU = 46, GAP = 14, RATIO = 1200 / 1022;
-  document.body.classList.toggle("borne-ouverte", !!arcadeOuverte);
-  if (arcadeOuverte) {
-    const W = stage.clientWidth, Hmax = Math.max(300, window.innerHeight - haut);
-    const Wmin = 1400;                                          // hauteur maximale tant que la page ne dépasse pas la fenêtre de trop : en dessous de Wmin, on réduit
-    const h = Math.max(300, Math.min(Hmax, (Math.max(W, Wmin) - GAP + BANDEAU * 2 / 3) / (RATIO + 2 / 3)));
+// ---------------- graphics size ----------------
+// The graphics take all the height left by the controls: we measure what is above (toolbars, texts)
+// and give it to the CSS (--top), on every size or content change of these areas.
+function adjustSize() {
+  const stage = document.querySelector(".stage"), up = Math.ceil(stage.getBoundingClientRect().top + window.scrollY + 10);
+  if (up > 0 && up !== Number(document.documentElement.dataset.up)) { document.documentElement.dataset.up = up; document.documentElement.style.setProperty("--up", up + "px"); }
+  // Cabinet open: the animation (main) and the cabinet have the same height h; the cabinet (2:3) is lower by the banner of its buttons.
+  const anim = $("colAnim"), BANNER = 46, GAP = 14, RATIO = 1200 / 1022;
+  document.body.classList.toggle("cabinet-open", !!arcadeOpen);
+  if (arcadeOpen) {
+    const W = stage.clientWidth, Hmax = Math.max(300, window.innerHeight - up);
+    const Wmin = 1400;                                          // maximum height as long as the page does not exceed the window by too much: below Wmin, we shrink
+    const h = Math.max(300, Math.min(Hmax, (Math.max(W, Wmin) - GAP + BANNER * 2 / 3) / (RATIO + 2 / 3)));
     anim.style.flex = "none"; anim.style.maxWidth = "none"; anim.style.width = Math.floor(h * RATIO) + "px";
-    $("colBorne").style.setProperty("--hm", Math.floor(h - BANDEAU) + "px");
-  } else { anim.style.flex = ""; anim.style.maxWidth = ""; anim.style.width = ""; $("colBorne").style.removeProperty("--hm"); }
+    $("colCabinet").style.setProperty("--hm", Math.floor(h - BANNER) + "px");
+  } else { anim.style.flex = ""; anim.style.maxWidth = ""; anim.style.width = ""; $("colCabinet").style.removeProperty("--hm"); }
 }
-window.addEventListener("resize", ajusterTaille);
-if (window.ResizeObserver) { const ro = new ResizeObserver(ajusterTaille); for (const e of document.querySelectorAll("header, .barre, #info, #texteSortie")) ro.observe(e); }
-// ---------------- démarrage ----------------
-$("ftp").value = memo.lire("ftp", "250");
-$("fcmax").value = memo.lire("fcmax", "190");
-$("fcmax").addEventListener("change", () => memo.ecrire("fcmax", $("fcmax").value));
-restaurerGithub(); remplirSeances(""); initModes();
-const idSeance = memo.lire("seance", "");
-if (idSeance && defs[idSeance]) {
-  $("seance").value = idSeance;
-  if (defs[idSeance].paresseux) lireDefDossier(idSeance).then((ok) => { if (ok && !defCourante) chargerDef(defs[idSeance]); else if (!ok) $("seance").value = ""; });   // séance GitHub mémorisée : téléchargée au démarrage
-  else chargerDef(defs[idSeance]);
+window.addEventListener("resize", adjustSize);
+if (window.ResizeObserver) { const ro = new ResizeObserver(adjustSize); for (const e of document.querySelectorAll("header, .bar, #info, #textRide")) ro.observe(e); }
+// ---------------- startup ----------------
+$("ftp").value = memo.read("ftp", "250");
+$("fcmax").value = memo.read("fcmax", "190");
+$("fcmax").addEventListener("change", () => memo.write("fcmax", $("fcmax").value));
+restoreGithub(); fillWorkouts(""); initModes();
+const idWorkout = memo.read("workout", "");
+if (idWorkout && defs[idWorkout]) {
+  $("workout").value = idWorkout;
+  if (defs[idWorkout].lazy) readDefFolder(idWorkout).then((ok) => { if (ok && !defCurrent) loadDef(defs[idWorkout]); else if (!ok) $("workout").value = ""; });   // remembered GitHub workout: downloaded at startup
+  else loadDef(defs[idWorkout]);
 }
-majBoutonsBle(); majBoutonClick(); majAppareils(); majTextes(); initDossier(); ajusterTaille();
-chargerMode("promenade"); ouvrirBorne(memo.lire("borne.ouverte", "0") === "1");
-requestAnimationFrame(dessiner);
+updateButtonsBle(); updateButtonClick(); updateDevices(); updateTexts(); initFolder(); adjustSize();
+loadMode("stroll"); openCabinet(memo.read("cabinet.open", "0") === "1");
+requestAnimationFrame(draw);
 
-// Le tick est cadencé par un Worker : les minuteurs d'un onglet masqué ou recouvert sont ralentis par
-// le navigateur, ceux d'un Worker non. Si le Worker est impossible, repli sur setInterval.
+// The tick is driven by a Worker: timers of a hidden or covered tab are slowed down by
+// the browser, those of a Worker are not. If the Worker is impossible, fall back to setInterval.
 let cadence = null;
 try {
   const w = new Worker(URL.createObjectURL(new Blob(["setInterval(()=>postMessage(0),200)"], { type: "text/javascript" })));
@@ -723,7 +771,7 @@ try {
   cadence = w;
 } catch (e) { log("Worker unavailable (" + e.message + "): falling back to setInterval."); cadence = setInterval(tick, 200); }
 log("Page ready.");
-setTimeout(reconnexionAuto, 600);
+setTimeout(reconnectionAuto, 600);
 
-window.MR = { borne: ouvrirBorne, borneJeux: () => borneJeux, memoire, reconnexionAuto, defilement: () => coefDefil, ajustErg: () => ajustErg, lancerBoost, tenirFrein, sortie: () => sortie, click: Click, rapport: () => rapport, changerRapport, fixerRapport, touches, etat, entree, lecteur, sim, valeurs, tick, chargerDef, defs: () => defs, mode: () => modeNom, sons, promenade: () => modes.promenade.obj };
+window.MR = { cabinet: openCabinet, cabinetGames: () => cabinetGames, memory, reconnectionAuto, scrolling: () => coefScroll, adjustErg: () => adjustErg, launchBoost, holdBrake, ride: () => ride, click: Click, gear: () => gear, changeGear, setGear, keys, state, input, player, sim, values, tick, loadDef, defs: () => defs, mode: () => modeName, sounds, stroll: () => modes.stroll.obj };
 })();

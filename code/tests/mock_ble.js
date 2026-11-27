@@ -1,12 +1,12 @@
-try { if (localStorage.getItem("micro-rider.reglages") === null) localStorage.setItem("micro-rider.reglages", "1"); } catch (e) {}   // réglages ouverts par défaut pour les tests
+try { if (localStorage.getItem("micro-rider.settings") === null) localStorage.setItem("micro-rider.settings", "1"); } catch (e) {}   // settings open by default for the tests
 
 (() => {
-  const canon = n => `0000${n.toString(16).padStart(4,'0')}-0000-1000-8000-00805f9b34fb`;
+  const cannon = n => `0000${n.toString(16).padStart(4,'0')}-0000-1000-8000-00805f9b34fb`;
   class Evt { constructor(){ this.l = {}; } addEventListener(t,f){ const a=(this.l[t] ||= []); if(!a.includes(f)) a.push(f); } dispatch(t,e){ (this.l[t]||[]).forEach(f=>f(e)); } }
   window.__writes = []; window.__opts = [];
   const props = p => Object.assign({read:false,write:false,writeWithoutResponse:false,notify:false,indicate:false}, p);
   function mkChar(num, p, readBytes){
-    const c = new Evt(); c.uuid = canon(num); c.properties = props(p);
+    const c = new Evt(); c.uuid = cannon(num); c.properties = props(p);
     c.startNotifications = async () => c;
     c.readValue = async () => new DataView(Uint8Array.from(readBytes || [0]).buffer);
     if (p.write) c.writeValueWithResponse = async (buf) => {
@@ -22,7 +22,7 @@ try { if (localStorage.getItem("micro-rider.reglages") === null) localStorage.se
     };
     return c;
   }
-  const svc = (num, chars) => ({ uuid: canon(num), getCharacteristics: async () => chars });
+  const svc = (num, chars) => ({ uuid: cannon(num), getCharacteristics: async () => chars });
   const dev = (name, services, id) => { const d = new Evt(); d.name = name; d.id = id || ('id-' + name);
     d.gatt = { connected:false, connect: async () => { if ((localStorage.getItem('__fail') || '').split(',').includes(d.id)) { const e = new Error('Connection failed'); e.name = 'NetworkError'; throw e; } d.gatt.connected = true; return d.gatt; },
       disconnect(){ if(!d.gatt.connected) return; d.gatt.connected = false; d.dispatch('gattserverdisconnected', {}); },
@@ -34,7 +34,7 @@ try { if (localStorage.getItem("micro-rider.reglages") === null) localStorage.se
   M.band = dev('HW9 20937', [ svc(0x180d,[M.hr]), svc(0x180f,[mkChar(0x2a19,{read:true},[64])]) ]);
   M.csc = mkChar(0x2a5b,{notify:true}); M.cscFeat = mkChar(0x2a5c,{read:true},[0x02,0x00]);
   M.cad = dev('Wahoo CADENCE', [ svc(0x1816,[M.csc, M.cscFeat]), svc(0x180f,[mkChar(0x2a19,{read:true},[90])]) ]);
-  M.cadRoue = dev('Capteur vitesse', [ svc(0x1816,[M.csc, mkChar(0x2a5c,{read:true},[0x01,0x00])]) ]);
+  M.cadWheel = dev('Speed sensor', [ svc(0x1816,[M.csc, mkChar(0x2a5c,{read:true},[0x01,0x00])]) ]);
   const ZC = '00000001-19ca-4651-86e5-fa29dcdd09d1', zc = n => `0000000${n}-19ca-4651-86e5-fa29dcdd09d1`;
   window.__cwrites = [];
   const ck = (n, p) => { const c = new Evt(); c.uuid = zc(n); c.properties = props(p); c.startNotifications = async () => c;
@@ -43,9 +43,9 @@ try { if (localStorage.getItem("micro-rider.reglages") === null) localStorage.se
   M.click = dev('Zwift Click', [ { uuid: ZC, getCharacteristics: async () => [M.ckn, M.ckw], getCharacteristic: async (u) => [M.ckn, M.ckw].find(c => c.uuid === u) } ]);
   M.ckSend = (a, b) => M.emit(M.ckn, [0x37, 0x08, a, 0x10, b]);
   M.emit = (c, bytes) => { c.value = new DataView(Uint8Array.from(bytes).buffer); c.dispatch('characteristicvaluechanged', {target:c}); };
-  const tous = () => [M.hub, M.band, M.click, M.cad, M.cadRoue];
-  const autorises = () => JSON.parse(localStorage.getItem('__auth') || '[]');
+  const all = () => [M.hub, M.band, M.click, M.cad, M.cadWheel];
+  const allowed = () => JSON.parse(localStorage.getItem('__auth') || '[]');
   Object.defineProperty(navigator, 'bluetooth', { configurable:true, value:{
-    requestDevice: async (o) => { window.__opts.push(JSON.stringify(o)); const d = window.__next === 'hr' ? M.band : window.__next === 'click' ? M.click : window.__next === 'cad' ? M.cad : window.__next === 'cadroue' ? M.cadRoue : M.hub; localStorage.setItem('__auth', JSON.stringify([...new Set([...autorises(), d.id])])); return d; },
-    getDevices: localStorage.getItem('__nogd') ? undefined : async () => tous().filter(d => autorises().includes(d.id)) } });
+    requestDevice: async (o) => { window.__opts.push(JSON.stringify(o)); const d = window.__next === 'hr' ? M.band : window.__next === 'click' ? M.click : window.__next === 'cad' ? M.cad : window.__next === 'cadroue' ? M.cadWheel : M.hub; localStorage.setItem('__auth', JSON.stringify([...new Set([...allowed(), d.id])])); return d; },
+    getDevices: localStorage.getItem('__nogd') ? undefined : async () => all().filter(d => allowed().includes(d.id)) } });
 })();

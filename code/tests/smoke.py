@@ -5,7 +5,7 @@ with sync_playwright() as p:
     pg.goto('file:///home/claude/mr/code/micro-rider.html'); pg.wait_for_timeout(2500)
     print('info:', pg.inner_text('#info'))
     pg.screenshot(path='shots/s1_promenade.png')
-    pg.evaluate('MR.borne(true)'); pg.wait_for_timeout(2500)
+    pg.evaluate('MR.cabinet(true)'); pg.wait_for_timeout(2500)
     print('info:', pg.inner_text('#info'))
     pg.screenshot(path='shots/s2_arcade.png')
     print('errs', errs)

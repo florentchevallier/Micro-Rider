@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Micro-Rider · Zwift controls explorer</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#0b1626;color:#d6e4f5;font:14px system-ui,without-serif}
+main{max-width:980px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:0 0 4px} p{color:#9db4d0;line-height:1.5;margin:6px 0}
+button,select{font:inherit;color:#e6eff7;background:#1a2e46;border:1px solid #50637a;padding:8px 12px;border-radius:7px;cursor:pointer}
+button:disabled{opacity:.45;cursor:default} button.strong{background:#2c6b5e;border-color:#4fa38f}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+#step{background:#12263f;border:1px solid #3d5876;border-radius:10px;padding:12px;margin:10px 0}
+#step b{font-size:18px;color:#ffdd62}
+pre{background:#07101c;border:1px solid #27405c;border-radius:8px;padding:10px;height:380px;overflow:auto;font:12px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;margin:8px 0}
+.n{color:#ffdd62} .e{color:#ff9b9b} .i{color:#8ec5ff} .d{color:#b6e4cf}
+label{display:flex;gap:6px;align-items:center}
+</style>
+</head>
+<body>
+<main>
+<h1>Zwift controls explorer</h1>
+<p>Diagnostic tool: it connects to a Bluetooth device (Zwift Click, Zwift Ride, Zwift Play…), listens to everything it sends and records it in a log, to be sent afterwards. It <b>sends nothing else</b> than the "RideOn" greeting (if the Zwift device asks for it) and changes nothing. Use it in Chrome (or Edge) on a computer; the device must <b>not be connected elsewhere</b> (close the Zwift or Companion app, turn off the phone's Bluetooth if needed) and be awake (press a button).</p>
+<div class="row">
+  <button id="bConnect" class="strong">1 · Connect a device</button>
+  <label title="If you do not see the device in the list, tick this box to see all Bluetooth devices"><input type="checkbox" id="all"> show all devices</label>
+  <label title="The Click and the Ride wait for this message before talking"><input type="checkbox" id="rideon" checked> send "RideOn"</label>
+  <button id="bDisconnect" disabled>Disconnect</button>
+  <span id="status" class="i">not connected</span>
+</div>
+<div id="step">
+  <div><b id="stepTitle">Guided test</b></div>
+  <p id="stepText">After connecting, click "Next" at each control: then press it <b>3 times</b> (one clean press, then release), leaving one second between presses. Each step is marked in the log.</p>
+  <div class="row"><button id="bNext" disabled>Next →</button><button id="bPrevious" disabled>← Previous</button><span id="counter"></span></div>
+</div>
+<div class="row">
+  <input id="note" placeholder="Free note (e.g. "I pressed the green button")" style="flex:1;min-width:220px;background:#07101c;color:#d6e4f5;border:1px solid #50637a;border-radius:7px;padding:8px">
+  <button id="bNote">Add to log</button>
+</div>
+<div class="row">
+  <button id="bDownload">Download the log (.txt)</button><button id="bCopy">Copy</button><button id="bErase">Erase</button>
+  <span id="num" class="d"></span>
+</div>
+<pre id="logbook" aria-live="off"></pre>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const ZWIFT = "00000001-19ca-4651-86e5-fa29dcdd09d1", RIDEON = [0x52, 0x69, 0x64, 0x65, 0x4f, 0x6e];
+const FC82 = "0000fc82-0000-1000-8000-00805f9b34fb";
+// Services whose access must be declared in advance (Web Bluetooth): the most common ones + Zwift's.
+const SERVICES = [ZWIFT, FC82, "generic_access", "generic_attribute", "device_information", "battery_service", "cycling_power", "cycling_speed_and_cadence", "fitness_machine", "heart_rate", "human_interface_device", "automation_io", "user_data",
+  "00001826-0000-1000-8000-00805f9b34fb", "0000fff0-0000-1000-8000-00805f9b34fb", "0000fe59-0000-1000-8000-00805f9b34fb"];
+const STEPS = [
+  "Touch nothing for 5 seconds (resting state)",
+  "D-PAD: up ▲", "D-PAD: down ▼", "D-PAD: left ◀", "D-PAD: right ▶",
+  "4 BUTTONS: the ORANGE button", "4 BUTTONS: the BLUE button", "4 BUTTONS: the GREEN button", "4 BUTTONS: the PINK button",
+  "\"Z\" button (logo) on the LEFT side", "\"Z\" button (logo) on the RIGHT side",
+  "LEFT paddle (orange): light press, then full",
+  "RIGHT paddle (orange): light press, then full",
+  "STEERING: slowly turn the handlebar left, back to center, then right, back to center",
+  "BRAKE (if distinct from the paddles): light press, then full",
+  "Two controls at the same time (e.g. d-pad up + orange button)",
+  "End: touch nothing for 5 seconds"
+];
+const t0 = performance.now(); let step = -1, currentDevice = null, numNotifications = 0, session = 0;
+const rows = [];
+const hex = (dv) => Array.from(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength)).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+const ts = () => ((performance.now() - t0) / 1000).toFixed(3).padStart(9);
+
+function write(text, cls = "") {
+  rows.push(text); const pre = $("logbook"), down = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+  const s = document.createElement("span"); if (cls) s.className = cls; s.textContent = text + "\n"; pre.append(s);
+  if (down) pre.scrollTop = pre.scrollHeight; $("num").textContent = numNotifications + " messages received";
+}
+const info = (m) => write(ts() + "  " + m, "i"), error = (m) => write(ts() + "  ⚠ " + m, "e");
+
+// Best-effort "protobuf" decoding: type byte, then fields (number:value). Shown in addition to the raw hexadecimal.
+function decoder(o) {
+  const out = []; let i = 1;
+  while (i < o.length) {
+    const key = o[i++], num = key >> 3, type = key & 7;
+    if (type === 0) { let v = 0, dec = 0, b; do { if (i >= o.length) return null; b = o[i++]; v += (b & 0x7f) * Math.pow(2, dec); dec += 7; } while (b & 0x80); out.push(num + ":" + v); }
+    else if (type === 2) { let n = 0, dec = 0, b; do { if (i >= o.length) return null; b = o[i++]; n |= (b & 0x7f) << dec; dec += 7; } while (b & 0x80); if (i + n > o.length) return null; out.push(num + ":[" + Array.from(o.slice(i, i + n)).map((x) => x.toString(16).padStart(2, "0")).join(" ") + "]"); i += n; }
+    else if (type === 5) { if (i + 4 > o.length) return null; out.push(num + ":f32(" + Array.from(o.slice(i, i + 4)).map((x) => x.toString(16).padStart(2, "0")).join(" ") + ")"); i += 4; }
+    else if (type === 1) { if (i + 8 > o.length) return null; out.push(num + ":f64"); i += 8; }
+    else return null;
+  }
+  return out.join(" ");
+}
+function onNotification(ma, uuidShort, dv) {
+  if (ma !== session) return; numNotifications++;
+  const o = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength), d = o.length > 1 ? decoder(o) : null;
+  write(ts() + "  " + uuidShort + "  [" + o.length + "]  " + hex(dv) + (d ? "    → type " + o[0].toString(16).padStart(2, "0") + " : " + d : ""), "d");
+}
+const short = (u) => (u.startsWith("0000") && u.endsWith("-0000-1000-8000-00805f9b34fb")) ? "0x" + u.slice(4, 8) : u.startsWith("0000000") && u.endsWith("-19ca-4651-86e5-fa29dcdd09d1") ? "zwift/" + u.slice(7, 8) : u;
+const props = (c) => ["broadcast", "read", "writeWithoutResponse", "write", "notify", "indicate"].filter((p) => c.properties[p]).join(",");
+
+async function connect() {
+  if (!navigator.bluetooth) { error("This browser does not support web Bluetooth: use Chrome or Edge on a computer."); return; }
+  try {
+    const options = $("all").checked ? { acceptAllDevices: true, optionalServices: SERVICES }
+      : { filters: [{ namePrefix: "Zwift" }, { namePrefix: "ZWIFT" }, { namePrefix: "Ride" }, { services: [ZWIFT] }, { services: [FC82] }], optionalServices: SERVICES };
+    const device = await navigator.bluetooth.requestDevice(options);
+    session++; const ma = session; currentDevice = device; numNotifications = 0;
+    write(""); info("Device chosen: \"" + (device.name || "(unnamed)") + "\""); $("status").textContent = "connection…";
+    device.addEventListener("gattserverdisconnected", () => { if (ma !== session) return; info("Device disconnected."); $("status").textContent = "disconnected"; $("bDisconnect").disabled = true; });
+    const server = await device.gatt.connect(); info("Connected.");
+    const services = await server.getPrimaryServices(); info(services.length + " service(s) accessible: " + services.map((s) => short(s.uuid)).join(", "));
+    let zwiftWrite = null;
+    for (const s of services) {
+      let cars = []; try { cars = await s.getCharacteristics(); } catch (e) { error("service " + short(s.uuid) + " : " + e.message); continue; }
+      for (const c of cars) {
+        write(ts() + "  service " + short(s.uuid) + "  characteristic " + short(c.uuid) + "  properties: " + props(c), "i");
+        if (c.properties.read && !(s.uuid === ZWIFT)) { try { const v = await c.readValue(); write(ts() + "      reading: " + hex(v) + "   (\"" + new TextDecoder().decode(v).replace(/[^\x20-\x7e]/g, "·") + "\")", "i"); } catch (e) { /* unreadable: normal */ } }
+        if (s.uuid === ZWIFT && c.uuid.startsWith("00000003")) zwiftWrite = c;
+        if (c.properties.notify || c.properties.indicate) {
+          c.addEventListener("characteristicvaluechanged", (e) => onNotification(ma, short(c.uuid), e.target.value));
+          try { await c.startNotifications(); } catch (e) { error("subscription " + short(c.uuid) + " : " + e.message); }
+        }
+      }
+    }
+    if ($("rideon").checked && zwiftWrite) {
+      const data = Uint8Array.from(RIDEON);
+      try { if (zwiftWrite.properties.writeWithoutResponse) await zwiftWrite.writeValueWithoutResponse(data); else await zwiftWrite.writeValue(data); info("\"RideOn\" sent."); }
+      catch (e) { error("sending RideOn: " + e.message); }
+    } else if ($("rideon").checked) info("No Zwift service found: \"RideOn\" not sent.");
+    $("status").textContent = "connected: " + (device.name || ""); $("bDisconnect").disabled = false; $("bNext").disabled = false; $("bPrevious").disabled = false;
+    info("Ready. Click \"Next\" to start the guided test, or simply press the controls.");
+  } catch (e) { error(e.name === "NotFoundError" ? "No device chosen (or none found: wake the device, or tick \"show all devices\")." : e.name + " : " + e.message); $("status").textContent = "not connected"; }
+}
+function goStep(n) {
+  step = Math.max(0, Math.min(STEPS.length - 1, n));
+  $("stepTitle").textContent = "Step " + (step + 1) + " / " + STEPS.length; $("stepText").innerHTML = ""; const b = document.createElement("b"); b.textContent = STEPS[step]; $("stepText").append(b, document.createTextNode(step === 0 || step === STEPS.length - 1 ? "" : " — 3 clean presses, one second apart, then click Next."));
+  $("counter").textContent = ""; write(ts() + "  ===== STEP " + (step + 1) + " : " + STEPS[step] + " =====", "n");
+}
+function logbookComplet() {
+  return "Micro-Rider · Zwift controls explorer\\n" + new Date().toISOString() + "\n" + navigator.userAgent + "\nDevice: " + (currentDevice ? currentDevice.name : "?") + "\n\n" + rows.join("\n") + "\n";
+}
+$("bConnect").onclick = connect;
+$("bDisconnect").onclick = () => { session++; if (currentDevice && currentDevice.gatt.connected) currentDevice.gatt.disconnect(); info("Disconnected."); $("status").textContent = "disconnected"; $("bDisconnect").disabled = true; };
+$("bNext").onclick = () => goStep(step + 1); $("bPrevious").onclick = () => goStep(step - 1);
+$("bNote").onclick = () => { const v = $("note").value.trim(); if (v) { write(ts() + "  NOTE: " + v, "n"); $("note").value = ""; } };
+$("note").addEventListener("keydown", (e) => { if (e.key === "Enter") $("bNote").click(); });
+$("bErase").onclick = () => { rows.length = 0; $("logbook").textContent = ""; numNotifications = 0; $("num").textContent = ""; };
+$("bCopy").onclick = async () => {
+  const text = logbookComplet(); let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { /* refused (phone, local page…): try the old method */ }
+  if (!ok) { const z = document.createElement("textarea"); z.value = text; z.style.cssText = "position:fixed;left:-9999px;top:0"; document.body.append(z); z.select(); try { ok = document.execCommand("copy"); } catch (e) { ok = false; } z.remove(); }
+  if (ok) { $("bCopy").textContent = "Copied ✓"; setTimeout(() => { $("bCopy").textContent = "Copy"; }, 1500); }
+  else error("copy not possible on this device: use \"Download the log\".");
+};
+$("bDownload").onclick = () => {
+  const a = document.createElement("a"), name = "logbook-zwift-" + new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19) + ".txt";
+  a.href = URL.createObjectURL(new Blob([logbookComplet()], { type: "text/plain" })); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+};
+info("Ready. Click \"1 · Connect a device\".");
+</script>
+</body>
+</html>

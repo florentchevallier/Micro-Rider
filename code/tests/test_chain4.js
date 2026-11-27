@@ -1,42 +1,42 @@
-const A = require('../code/js/jeux/chain4.js');
+const A = require('../code/js/games/chain4.js');
 let ok = 0, ko = 0;
-const t = (nom, c, d) => { if (c) { ok++; console.log('OK  ' + nom); } else { ko++; console.log('KO  ' + nom + '   -> ' + d); } };
-const partie = (coups) => { const e = A.nouvelle(); for (const c of coups) A.jouer(e, c); return e; };
+const t = (name, c, d) => { if (c) { ok++; console.log('OK  ' + name); } else { ko++; console.log('KO  ' + name + '   -> ' + d); } };
+const match = (moves) => { const e = A.newGame(); for (const c of moves) A.play(e, c); return e; };
 
-t('grille vide 6×7, le joueur commence', A.nouvelle().grille.length === 6 && A.nouvelle().grille[0].length === 7 && A.tour(A.nouvelle()) === A.JOUEUR);
-t('un pion tombe en bas de la colonne', (() => { const e = partie([3]); return e.grille[5][3] === 1; })());
-t('le pion suivant s\'empile et la main passe', (() => { const e = partie([3, 3]); return e.grille[4][3] === 2 && A.tour(e) === 1; })());
-t('horizontale : 4 pions du joueur', partie([0, 0, 1, 1, 2, 2, 3]).gagnant === 1);
-t('verticale : 4 pions du joueur', partie([0, 1, 0, 1, 0, 1, 0]).gagnant === 1);
-t('diagonale montante', partie([0, 1, 1, 2, 2, 3, 2, 3, 3, 6, 3]).gagnant === 1);
-t('diagonale descendante', partie([6, 5, 5, 4, 4, 3, 4, 3, 3, 0, 3]).gagnant === 1);
-t('la ligne gagnante contient 4 cases', partie([0, 0, 1, 1, 2, 2, 3]).ligne.length >= 4);
-t('victoire de l\'ordinateur (joueur 2)', partie([0, 1, 0, 1, 2, 1, 2, 1]).gagnant === 2);
-t('plus de coup possible après la victoire', (() => { const e = partie([0, 0, 1, 1, 2, 2, 3]); return A.jouer(e, 4) === null && A.colonnesJouables(e).length === 0; })());
-t('colonne pleine refusée', (() => { const e = partie([0, 0, 0, 0, 0, 0]); return A.jouer(e, 0) === null && !A.colonnesJouables(e).includes(0); })());
-t('partie nulle : grille pleine (42 coups) sans gagnant', (() => {
-  for (let k = 0; k < 20000; k++) { const e = A.nouvelle(); while (!e.gagnant && !e.nul) { const l = A.colonnesJouables(e); A.jouer(e, l[Math.floor(Math.random() * l.length)]); }
-    if (e.nul) return e.historique.length === 42 && !e.gagnant && A.colonnesJouables(e).length === 0 && A.restaurer(A.serialiser(e)).nul; }
-  return 'aucune partie nulle trouvée au hasard';
+t('empty grid 6×7, the human starts', A.newGame().grid.length === 6 && A.newGame().grid[0].length === 7 && A.turn(A.newGame()) === A.HUMAN);
+t('a piece falls to the bottom of the column', (() => { const e = match([3]); return e.grid[5][3] === 1; })());
+t('the next piece stacks and the turn passes', (() => { const e = match([3, 3]); return e.grid[4][3] === 2 && A.turn(e) === 1; })());
+t('horizontal: 4 player pieces', match([0, 0, 1, 1, 2, 2, 3]).winner === 1);
+t('vertical: 4 player pieces', match([0, 1, 0, 1, 0, 1, 0]).winner === 1);
+t('diagonale montante', match([0, 1, 1, 2, 2, 3, 2, 3, 3, 6, 3]).winner === 1);
+t('diagonale descendante', match([6, 5, 5, 4, 4, 3, 4, 3, 3, 0, 3]).winner === 1);
+t('the winning row contains 4 cells', match([0, 0, 1, 1, 2, 2, 3]).row.length >= 4);
+t('computer victory (player 2)', match([0, 1, 0, 1, 2, 1, 2, 1]).winner === 2);
+t('no more moves possible after the victory', (() => { const e = match([0, 0, 1, 1, 2, 2, 3]); return A.play(e, 4) === null && A.columnsPlayable(e).length === 0; })());
+t('full column refused', (() => { const e = match([0, 0, 0, 0, 0, 0]); return A.play(e, 0) === null && !A.columnsPlayable(e).includes(0); })());
+t('draw: full grid (42 moves) with no winner', (() => {
+  for (let k = 0; k < 20000; k++) { const e = A.newGame(); while (!e.winner && !e.tie) { const l = A.columnsPlayable(e); A.play(e, l[Math.floor(Math.random() * l.length)]); }
+    if (e.tie) return e.history.length === 42 && !e.winner && A.columnsPlayable(e).length === 0 && A.restore(A.serialize(e)).tie; }
+  return 'no draw found at random';
 })());
-t('annuler un coup', (() => { const e = partie([3, 4]); A.annulerUn(e); return e.grille[5][4] === 0 && e.historique.length === 1 && A.tour(e) === 2; })());
-t('annuler un tour : coup de l\'ordi + coup du joueur', (() => { const e = partie([3, 4]); A.annulerTour(e); return e.historique.length === 0; })());
-t('annuler après une victoire du joueur : un seul coup, la partie reprend', (() => { const e = partie([0, 0, 1, 1, 2, 2, 3]); A.annulerTour(e); return e.gagnant === 0 && e.historique.length === 6; })());
-t('annuler sur grille vide : rien', !A.annulerTour(A.nouvelle()));
-t('sauvegarde / reprise identiques', (() => { const e = partie([3, 2, 4, 4, 5]); const r = A.restaurer(A.serialiser(e)); return r && JSON.stringify(r.grille) === JSON.stringify(e.grille) && A.tour(r) === A.tour(e); })());
-t('reprise : données invalides refusées', A.restaurer('{"v":1,"historique":[9]}') === null && A.restaurer('nimporte') === null && A.restaurer('{"v":2}') === null);
+t('undo a move', (() => { const e = match([3, 4]); A.cancelUn(e); return e.grid[5][4] === 0 && e.history.length === 1 && A.turn(e) === 2; })());
+t('undo a turn: computer move + player move', (() => { const e = match([3, 4]); A.cancelTurn(e); return e.history.length === 0; })());
+t('undo after a player victory: a single move, the game resumes', (() => { const e = match([0, 0, 1, 1, 2, 2, 3]); A.cancelTurn(e); return e.winner === 0 && e.history.length === 6; })());
+t('undo on an empty grid: nothing', !A.cancelTurn(A.newGame()));
+t('save / resume identical', (() => { const e = match([3, 2, 4, 4, 5]); const r = A.restore(A.serialize(e)); return r && JSON.stringify(r.grid) === JSON.stringify(e.grid) && A.turn(r) === A.turn(e); })());
+t('resume: invalid data refused', A.restore('{"v":1,"history":[9]}') === null && A.restore('nimporte') === null && A.restore('{"v":2}') === null);
 const fixe = () => 0.5;
-t('l\'ordi gagne quand il peut', (() => { const e = partie([0, 1, 0, 1, 2, 1]); /* tour joueur... */ const e2 = partie([6, 0, 6, 1, 5, 2, 5]); /* ordi (2) a 0,1,2 en bas : doit jouer 3 */ return A.tour(e2) === 2 && A.coupOrdi(e2, fixe) === 3; })());
-t('l\'ordi bloque une victoire du joueur', (() => { const e = partie([0, 6, 1, 6, 2]); return A.tour(e) === 2 && A.coupOrdi(e, fixe) === 3; })());
-t('l\'ordi ne joue jamais dans une colonne pleine', (() => { const e = partie([0, 0, 0, 0, 0, 0]); for (let i = 0; i < 20; i++) if (A.coupOrdi(e, Math.random) === 0) return false; return true; })());
-t('100 parties au hasard (joueur aléatoire) : toujours terminées sans erreur, temps raisonnable', (() => {
-  const t0 = Date.now(); let gagnesOrdi = 0;
+t('the computer wins when it can', (() => { const e = match([0, 1, 0, 1, 2, 1]); /* player turn... */ const e2 = match([6, 0, 6, 1, 5, 2, 5]); /* computer (2) has 0,1,2 at the bottom: must play 3 */ return A.turn(e2) === 2 && A.moveComputer(e2, fixe) === 3; })());
+t('the computer blocks a player victory', (() => { const e = match([0, 6, 1, 6, 2]); return A.turn(e) === 2 && A.moveComputer(e, fixe) === 3; })());
+t('the computer never plays in a full column', (() => { const e = match([0, 0, 0, 0, 0, 0]); for (let i = 0; i < 20; i++) if (A.moveComputer(e, Math.random) === 0) return false; return true; })());
+t('100 random games (random player): always finished without error, reasonable time', (() => {
+  const t0 = Date.now(); let computerWins = 0;
   for (let k = 0; k < 100; k++) {
-    const e = A.nouvelle();
-    while (!e.gagnant && !e.nul) { const l = A.colonnesJouables(e); if (A.tour(e) === 1) A.jouer(e, l[Math.floor(Math.random() * l.length)]); else A.jouer(e, A.coupOrdi(e)); }
-    if (e.gagnant === 2) gagnesOrdi++;
+    const e = A.newGame();
+    while (!e.winner && !e.tie) { const l = A.columnsPlayable(e); if (A.turn(e) === 1) A.play(e, l[Math.floor(Math.random() * l.length)]); else A.play(e, A.moveComputer(e)); }
+    if (e.winner === 2) computerWins++;
   }
-  return gagnesOrdi >= 90 && Date.now() - t0 < 20000 ? true : 'ordi ' + gagnesOrdi + '/100 en ' + (Date.now() - t0) + ' ms';
+  return computerWins >= 90 && Date.now() - t0 < 20000 ? true : 'computer ' + computerWins + '/100 in ' + (Date.now() - t0) + ' ms';
 })());
-t('un coup de l\'ordi prend moins de 200 ms', (() => { const e = partie([3, 3, 2, 4]); const t0 = Date.now(); A.coupOrdi(e); return Date.now() - t0 < 200; })());
+t('a computer move takes less than 200 ms', (() => { const e = match([3, 3, 2, 4]); const t0 = Date.now(); A.moveComputer(e); return Date.now() - t0 < 200; })());
 console.log(`\n${ok} OK, ${ko} KO`); process.exit(ko ? 1 : 0);
