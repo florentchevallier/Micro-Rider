@@ -127,7 +127,7 @@ async function listGithub() {
   try {
     let tree = null, branch = null;
     for (const br of GITHUB.branches) {
-      const r = await fetch("https://api.github.com/rest/" + GITHUB.repo + "/git/trees/" + br + "?recursive=1");
+      const r = await fetch("https://api.github.com/repos/" + GITHUB.repo + "/git/trees/" + br + "?recursive=1");
       if (r.ok) { tree = await r.json(); branch = br; break; }
       if (r.status === 403 || r.status === 429) throw new Error("GitHub rate limit reached, try again in a few minutes");
     }
