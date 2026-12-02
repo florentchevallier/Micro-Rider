@@ -84,6 +84,7 @@ input[type=range]{width:100%;accent-color:#64e1d4}
     <label>Workout <select id="workout"></select></label>
     <button id="bStart" disabled>Start</button>
     <button id="bStop" disabled>Stop</button>
+    <button id="bNext" disabled title="End the current block now and start the next one (the workout gets shorter); from the last block, the workout ends">⏭️ Next block</button>
     <span id="stateWorkout"></span>
     <span class="sep"></span>
     <span class="gear" id="groupGear" role="group" aria-label="Virtual gear">
@@ -173,6 +174,11 @@ input[type=range]{width:100%;accent-color:#64e1d4}
       <span>Brake (hold)</span><kbd id="kBrake"></kbd><button id="cBrake">Change…</button>
       <span>Joystick left (no action for now)</span><kbd id="kLeft"></kbd><button id="cLeft">Change…</button>
       <span>Joystick right (no action for now)</span><kbd id="kRight"></kbd><button id="cRight">Change…</button>
+      <span>Start / pause / resume the workout</span><kbd id="kStartPause"></kbd><button id="cStartPause">Change…</button>
+      <span>Next block</span><kbd id="kNext"></kbd><button id="cNext">Change…</button>
+      <span>Sound on / off</span><kbd id="kMute"></kbd><button id="cMute">Change…</button>
+      <span>Zoom of the video window</span><kbd id="kZoom"></kbd><button id="cZoom">Change…</button>
+      <span>Open / close the video window</span><kbd id="kVideo"></kbd><button id="cVideo">Change…</button>
     </div>
     <div class="small" id="infoKeys" style="font-size:12px;color:var(--soft);margin-top:8px">In free-resistance mode, − and + change gear (simulated slope). During an ERG step, they change the workout target by 5 % per notch (from −50 % to +50 %). The + and − keys mirror the two push buttons of the cabinet. Brake and boost only affect the virtual bike, never the trainer's resistance.</div>
   </details>

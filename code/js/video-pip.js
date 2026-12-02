@@ -8,7 +8,9 @@
      - the graph (the workout plan with live curves, or the free ride graph), without legends, taking all the remaining room.
    Two arrangements, chosen from the shape of the window (see bestLayout): "stacked" (block and values on top,
    graph below over the whole width) or "row" (everything on one line, for a very wide and low window).
-   Left of the block: 🔊/🔇 mute and 🔍 zoom (the zoom of the graph, off by default, remembered).
+   Left of the block: 🔊/🔇 mute, 🔍 zoom (the zoom of the graph, off by default, remembered), ▶️/⏸️ start / pause / resume
+   and ⏭️ next block (the same as the buttons of the page). The keyboard shortcuts of the page also work when this window
+   has the focus: its keys are passed on to the page.
    Opening the window mutes the sounds (temporarily: nothing is remembered); closing it restores them,
    unless the mute was changed by hand in the meantime.
    The page keeps owning Bluetooth and the workout: update(S) is called by its worker-paced tick.
@@ -22,26 +24,34 @@ let zoomOn = false, zoomAnim = 0, lastUpdate = 0;
 let mutedByVideo = false;
 
 const BACKGROUND = "#081326", GAP = 8, MARGIN = 6;   // CSS pixels
-const TOOLS = 40;                                     // width kept on the left for the two buttons (CSS pixels)
+// Buttons on the left: one column of four when the room is high enough, else a 2 × 2 grid (wider). Width kept for them, CSS pixels:
+const TOOLS_COLUMN = 40, TOOLS_GRID = 76, COLUMN_MIN_H = 100;
 
 const CSS = `
   *{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;background:${BACKGROUND};color:#e8f3ff;font:14px system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
   main{position:relative;width:100%;height:100%}
   canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
-  .tools{position:absolute;display:flex;flex-direction:column;gap:4px}
+  .tools{position:absolute;display:grid;gap:4px}
   .tool{width:34px;height:34px;border:1px solid #2f4663;border-radius:8px;background:#10243e;color:#e8f3ff;font-size:16px;cursor:pointer;padding:0;line-height:1}
   .tool:hover{background:#17335a}.tool[aria-pressed="true"]{background:#1d4a7a;border-color:#63e5de}
+  .tool:disabled{opacity:.35;cursor:default}.tool:disabled:hover{background:#10243e}
 `;
 
 function isOpen() { return !!(pip && !pip.closed && F); }
 
+const setText = (el, t) => { if (el.textContent !== t) el.textContent = t; };
 function refreshTools() {
   if (!F) return;
-  const muted = ctx.sounds.mute();
-  F.mute.textContent = muted ? "🔇" : "🔊"; F.mute.setAttribute("aria-pressed", String(muted));
-  F.mute.title = muted ? "Sound is off: click to turn it on" : "Sound is on: click to turn it off";
+  const muted = ctx.sounds.mute(), key = (a) => " (key: " + ctx.keyName(a) + ")";
+  setText(F.mute, muted ? "🔇" : "🔊"); F.mute.setAttribute("aria-pressed", String(muted));
+  F.mute.title = (muted ? "Sound is off: click to turn it on" : "Sound is on: click to turn it off") + key("mute");
   F.zoom.setAttribute("aria-pressed", String(zoomOn));
-  F.zoom.title = zoomOn ? "Workout zoom is on: click to see the whole workout" : "Workout zoom is off: click to magnify the next minutes";
+  F.zoom.title = (zoomOn ? "Workout zoom is on: click to see the whole workout" : "Workout zoom is off: click to magnify the next minutes") + key("zoom");
+  const state = (ctx.values().player || {}).state || "none", running = state === "running";
+  setText(F.play, running ? "⏸️" : "▶️"); F.play.disabled = state === "none";
+  F.play.title = ({ running: "Pause the workout", pause: "Resume the workout", finished: "Restart the workout" }[state] || "Start the workout") + key("startPause");
+  F.next.disabled = !(running || state === "pause");
+  F.next.title = "End the current block now and start the next one (from the last block, the workout ends)" + key("next");
 }
 
 // Arrangement of the window, in CSS pixels. Each part has its own scale (CSS pixels per unit of the page's canvas,
@@ -64,9 +74,9 @@ function fitValues(w, h, valuesSize) {
   return best;
 }
 // "stacked": [buttons][block][values] on top, the graph below over the whole width.
-function stacked(aw, ah, withBlock, valuesSize) {
-  const topH = TOP_SHARE * ah, room = aw - TOOLS, l = { name: "stacked", at: {}, size: {}, scales: {} };
-  let x = TOOLS, h = topH;
+function stacked(aw, ah, withBlock, valuesSize, toolsW) {
+  const topH = TOP_SHARE * ah, room = aw - toolsW, l = { name: "stacked", at: {}, size: {}, scales: {} };
+  let x = toolsW, h = topH;
   if (withBlock) {
     const s = Math.min(BLOCK_SHARE * room / BLOCK[0], topH / BLOCK[1]);
     l.at.block = [x, 0]; l.size.block = BLOCK; l.scales.block = s; h = BLOCK[1] * s; x += BLOCK[0] * s + GAP;
@@ -81,16 +91,16 @@ function stacked(aw, ah, withBlock, valuesSize) {
   return l;
 }
 // "row": [buttons][block][values][graph] on one line, the graph takes all the remaining width and the whole height.
-function row(aw, ah, withBlock, valuesSize) {
+function row(aw, ah, withBlock, valuesSize, toolsW) {
   const l = { name: "row", at: {}, size: {}, scales: {} };
   let best = null;
   for (const cols of [1, 2]) {    // values in 1 or 2 columns, same scale as the block; the graph keeps at least its smallest width
-    const v = valuesSize(cols), leftW = (withBlock ? BLOCK[0] : 0) + v[0], gaps = TOOLS + (withBlock ? GAP : 0) + GAP;
+    const v = valuesSize(cols), leftW = (withBlock ? BLOCK[0] : 0) + v[0], gaps = toolsW + (withBlock ? GAP : 0) + GAP;
     const s = Math.min(ah / Math.max(withBlock ? BLOCK[1] : 0, v[1]), (aw - gaps) / (leftW + STRIP_MIN[0]));
     if (!best || s > best.s + 1e-9) best = { s, cols, v };
   }
   const { s, cols, v } = best;
-  let x = TOOLS;
+  let x = toolsW;
   if (withBlock) { l.at.block = [x, (ah - BLOCK[1] * s) / 2]; l.size.block = BLOCK; l.scales.block = s; x += BLOCK[0] * s + GAP; }
   l.at.values = [x, (ah - v[1] * s) / 2]; l.size.values = v; l.scales.values = s; l.cols = cols; x += v[0] * s + GAP;
   l.at.strip = [x, 0]; l.size.strip = [aw - x, ah];
@@ -103,7 +113,10 @@ const stripScale = (w, h) => Math.min(STRIP_MAX_SCALE, w / STRIP_MIN[0], h / STR
 // Comparing the sizes of the figures was tried and dropped: it gave "row" for small windows of ordinary shape, with tiny figures.
 function bestLayout(width, height, withBlock, valuesSize) {
   const aw = width - 2 * MARGIN, ah = height - 2 * MARGIN;
-  return width >= ROW_RATIO * height ? row(aw, ah, withBlock, valuesSize) : stacked(aw, ah, withBlock, valuesSize);
+  const f = width >= ROW_RATIO * height ? row : stacked;
+  const l = f(aw, ah, withBlock, valuesSize, TOOLS_COLUMN);          // buttons in one column if the room is high enough...
+  if (l.tools[2] >= COLUMN_MIN_H) return l;
+  return Object.assign(f(aw, ah, withBlock, valuesSize, TOOLS_GRID), { toolsGrid: true });   // ... else in a 2 × 2 grid
 }
 
 function update(S) {
@@ -145,10 +158,18 @@ function draw(S) {
 
 // The two buttons, stacked left of the block (or of the values); smaller if the height is short, side by side if very short.
 function placeTools(l) {
-  const [x, y, h] = l.tools, side = Math.max(20, Math.min(34, Math.floor((h - 4) / 2))), horizontal = h < 2 * 20 + 4;
+  const [x, y, h] = l.tools, grid = l.toolsGrid;
+  const side = grid ? Math.max(16, Math.min(34, Math.floor((h - 4) / 2))) : Math.min(34, Math.floor((h - 12) / 4));
   const t = F.tools.style;
-  t.left = (MARGIN + x) + "px"; t.top = (MARGIN + y) + "px"; t.flexDirection = horizontal ? "row" : "column";
-  for (const b of [F.mute, F.zoom]) { b.style.width = b.style.height = side + "px"; b.style.fontSize = Math.round(side * 0.47) + "px"; }
+  t.left = (MARGIN + x) + "px"; t.top = (MARGIN + y) + "px"; t.gridTemplateColumns = grid ? "auto auto" : "auto";
+  for (const b of [F.mute, F.play, F.zoom, F.next]) { b.style.width = b.style.height = side + "px"; b.style.fontSize = Math.round(side * 0.47) + "px"; }
+}
+// Keys pressed in this window are passed on to the page, so its shortcuts work from here too.
+function passKey(e) {
+  if ((e.key === "Enter" || e.key === " ") && e.target && e.target.tagName === "BUTTON") return;   // a focused button of this window
+  const copy = new KeyboardEvent(e.type, { key: e.key, code: e.code, repeat: e.repeat, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, shiftKey: e.shiftKey, bubbles: true, cancelable: true });
+  document.dispatchEvent(copy);
+  if (copy.defaultPrevented) e.preventDefault();
 }
 
 function build(w) {
@@ -158,11 +179,12 @@ function build(w) {
   const el = (tag, cls, text) => { const e = doc.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
   const main = el("main"), canvas = doc.createElement("canvas");
   canvas.setAttribute("aria-label", "Micro-Rider training data: workout block, live values and workout graph");
-  const tools = el("div", "tools"), mute = el("button", "tool"), zoom = el("button", "tool", "🔍");
-  mute.type = zoom.type = "button"; mute.id = "pipMute"; zoom.id = "pipZoom";
-  tools.append(mute, zoom);
+  const tools = el("div", "tools"), mute = el("button", "tool"), zoom = el("button", "tool", "🔍"), play = el("button", "tool"), next = el("button", "tool", "⏭️");
+  mute.type = zoom.type = play.type = next.type = "button"; mute.id = "pipMute"; zoom.id = "pipZoom"; play.id = "pipPlay"; next.id = "pipNext";
+  tools.append(mute, zoom, play, next);    // one column: 🔊 🔍 ▶️ ⏭️; 2 × 2 grid: 🔊 🔍 / ▶️ ⏭️ (set by placeTools)
   main.append(canvas, tools); doc.head.append(style); doc.body.replaceChildren(main);
-  return { canvas, tools, mute, zoom };
+  doc.addEventListener("keydown", passKey); doc.addEventListener("keyup", passKey);
+  return { canvas, tools, mute, zoom, play, next };
 }
 
 function release(w) {
@@ -190,8 +212,10 @@ function init(services) {
     try {
       const w = await api.requestWindow({ width: 900, height: 260 });
       F = build(w); pip = w; lastUpdate = 0; zoomAnim = zoomOn ? 1 : 0;
-      F.mute.addEventListener("click", () => { ctx.sounds.setMute(!ctx.sounds.mute(), true); refreshTools(); ctx.refreshMute(); });
-      F.zoom.addEventListener("click", () => { zoomOn = !zoomOn; ctx.memo.write("video-zoom", zoomOn ? "1" : "0"); update(ctx.values()); });
+      F.mute.addEventListener("click", () => { toggleMute(); F.mute.blur(); });
+      F.zoom.addEventListener("click", () => { toggleZoom(); F.zoom.blur(); });
+      F.play.addEventListener("click", () => { ctx.startPause(); refreshTools(); F.play.blur(); });
+      F.next.addEventListener("click", () => { ctx.nextBlock(); refreshTools(); F.next.blur(); });
       w.addEventListener("pagehide", () => release(w), { once: true });
       mutedByVideo = !ctx.sounds.mute();
       if (mutedByVideo) ctx.sounds.setMute(true, true);          // watching a video: the animation sounds are off
@@ -207,5 +231,13 @@ function init(services) {
   });
 }
 
-scope.VideoPip = { init, update, isOpen, close: () => { if (isOpen()) { const w = pip; w.close(); release(w); } } };
+// Sound of the window (button 🔊 and, while the window is open, the shortcut of the page): not remembered, like the mute set at opening.
+function toggleMute() { ctx.sounds.setMute(!ctx.sounds.mute(), true); refreshTools(); ctx.refreshMute(); }
+// Zoom of the graph of this window (button 🔍 and its shortcut); nothing when the window is closed.
+function toggleZoom() {
+  if (!isOpen()) return;
+  zoomOn = !zoomOn; ctx.memo.write("video-zoom", zoomOn ? "1" : "0"); update(ctx.values());
+}
+
+scope.VideoPip = { init, update, isOpen, toggleZoom, toggleMute, refresh: () => refreshTools(), close: () => { if (isOpen()) { const w = pip; w.close(); release(w); } } };
 })(typeof window !== "undefined" ? window : globalThis);

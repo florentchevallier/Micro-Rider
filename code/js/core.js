@@ -126,12 +126,26 @@ function targetA(workout, t) {
 // States: "none" (no workout loaded), "ready", "running", "pause", "finished".
 function createPlayer() {
   return {
-    workout: null, t: 0, state: "none",
-    load(workout) { this.workout = workout; this.t = 0; this.state = workout ? "ready" : "none"; },
-    start() { if (this.workout && (this.state === "ready" || this.state === "finished")) { this.t = 0; this.state = "running"; } },
+    workout: null, full: null, t: 0, state: "none",     // full: the workout as loaded (workout may be shortened by next())
+    load(workout) { this.workout = this.full = workout; this.t = 0; this.state = workout ? "ready" : "none"; },
+    start() { if (this.workout && (this.state === "ready" || this.state === "finished")) { this.workout = this.full; this.t = 0; this.state = "running"; } },
     pause() { if (this.state === "running") this.state = "pause"; },
     resume() { if (this.state === "pause") this.state = "running"; },
-    stop() { if (this.workout) { this.t = 0; this.state = "ready"; } },
+    stop() { if (this.workout) { this.workout = this.full; this.t = 0; this.state = "ready"; } },
+    // Skip the rest of the current block (running or paused; a pause stays a pause): the clock does not move, the block
+    // ends now (cut to the time already done) and the next one starts at once; the following blocks come earlier and the
+    // workout is shorter by the time skipped. From the last block: the workout is finished now.
+    // Only for this run: Stop and Start / Restart give back the whole workout (full).
+    next() {
+      if (this.state !== "running" && this.state !== "pause") return;
+      const w = this.workout, t = this.t, i = w.steps.findIndex((e) => t >= e.t0 && t < e.t0 + e.dur);
+      if (i < 0) return;
+      const e = w.steps[i], done = t - e.t0, skipped = e.dur - done, steps = w.steps.slice(0, i);
+      if (done > 1e-6) steps.push(Object.assign({}, e, { dur: done, w1: e.free ? e.w1 : e.w0 + (e.w1 - e.w0) * done / e.dur }));   // a ramp stops at the power reached
+      for (const s of w.steps.slice(i + 1)) steps.push(Object.assign({}, s, { t0: s.t0 - skipped }));
+      this.workout = Object.assign({}, w, { steps, duration: w.duration - skipped });   // wMax unchanged: the graph keeps its scale
+      if (i === w.steps.length - 1) { this.t = this.workout.duration; this.state = "finished"; }
+    },
     advance(dt) {
       if (this.state !== "running") return;
       this.t += dt;

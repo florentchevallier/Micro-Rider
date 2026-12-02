@@ -198,7 +198,8 @@ $("file").addEventListener("change", async (e) => {
     fillWorkouts(id); loadDef(defs[id]);
   } catch (err) { info("⚠ " + f.name + " : " + err.message); log("⚠ file " + f.name + " : " + err.message); }
 });
-$("bStart").addEventListener("click", () => {
+// Start / Pause / Resume: the button of the page, the video window and the keyboard do the same.
+function startPause() {
   if (player.state === "ready" || player.state === "finished") {
     history = []; lastSecond = -1; player.start(); log("Workout started.");
     setGear(Core.GEARS.default, "workout start"); resetErg();
@@ -206,7 +207,19 @@ $("bStart").addEventListener("click", () => {
   else if (player.state === "running") { player.pause(); pauseAuto = false; log("Workout paused."); }
   else if (player.state === "pause") { player.resume(); pauseAuto = false; log("Workout resumed."); }
   updateTexts();
-});
+}
+// Next block: the current block ends now and the next one starts at once (the workout gets shorter by the time skipped;
+// from the last block, the workout is finished). The ride keeps recording.
+function nextBlock() {
+  if (player.state !== "running" && player.state !== "pause") return;
+  const before = player.workout.duration;
+  player.next(); resetErg();
+  const skipped = " (" + mmss(before - player.workout.duration) + " skipped)";
+  log((player.state === "finished" ? "Last block cut: workout finished" : "Block cut, next block") + skipped + ".");
+  updateTexts();
+}
+$("bStart").addEventListener("click", startPause);
+$("bNext").addEventListener("click", nextBlock);
 $("bStop").addEventListener("click", () => { resetErg(); player.stop(); history = []; pauseAuto = false; log("Workout stopped: back to free ride (the ride keeps recording)."); updateTexts(); });
 
 // ---------------- Bluetooth ----------------
@@ -324,7 +337,8 @@ const NAMES_KEYS = { "+": "+ (plus)", "-": "− (minus)", ArrowUp: "↑ Up", Arr
 const nameKey = (k) => NAMES_KEYS[k] || (k.length === 1 ? k.toUpperCase() : k);
 // The gears go to the two push buttons of the cabinet (+ and − keys, like the Zwift Click); the joystick does
 // up = boost, down = brake; left/right (changing lanes) have no action yet: only the halo reacts.
-const DEFAULT_KEYS = { plus: "+", minus: "-", boost: "ArrowUp", brake: "ArrowDown", left: "ArrowLeft", right: "ArrowRight" };
+// startPause … video: shortcuts of the workout and video-window buttons (they also work when the video window has the focus).
+const DEFAULT_KEYS = { plus: "+", minus: "-", boost: "ArrowUp", brake: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", startPause: "p", next: "n", mute: "m", zoom: "o", video: "v" };
 const ACTIONS = Object.keys(DEFAULT_KEYS);
 const cap = (a) => a[0].toUpperCase() + a.slice(1);
 const keys = {}; for (const a of ACTIONS) keys[a] = memo.read("key." + a, DEFAULT_KEYS[a]);
@@ -402,8 +416,13 @@ function updateKeys() {
     $("c" + cap(a)).textContent = capture === a ? "Press a key…" : "Change…";
   }
   $("bPlus").title = "Harder (key: " + nameKey(keys.plus) + ")"; $("bMinus").title = "Easier (key: " + nameKey(keys.minus) + ")";
+  $("bStart").title = "Start / pause / resume the workout (key: " + nameKey(keys.startPause) + ")";
+  $("bNext").title = "End the current block now and start the next one (the workout gets shorter); from the last block, the workout ends (key: " + nameKey(keys.next) + ")";
+  $("bMute").title = "Mute / unmute all sound (key: " + nameKey(keys.mute) + ")";
+  if (!$("bVideo").disabled) $("bVideo").title = "Keep a live training strip above your video (key: " + nameKey(keys.video) + ")";
+  VideoPip.refresh();
 }
-const LABELS = { plus: "harder gear", minus: "easier gear", boost: "boost", brake: "brake", left: "joystick left", right: "joystick right" };
+const LABELS = { plus: "harder gear", minus: "easier gear", boost: "boost", brake: "brake", left: "joystick left", right: "joystick right", startPause: "start / pause / resume", next: "next block", mute: "sound on / off", zoom: "zoom of the video window", video: "video window" };
 for (const a of ACTIONS) $("c" + cap(a)).addEventListener("click", () => { capture = capture === a ? null : a; updateKeys(); });
 document.addEventListener("keydown", (e) => {
   if (capture) {
@@ -429,6 +448,11 @@ document.addEventListener("keydown", (e) => {
   else if (action === "minus") changeGear(-1, "keyboard");
   else if (action === "boost") { arcadeUp(true); launchBoost("keyboard"); }
   else if (action === "brake") holdBrake(true);
+  else if (action === "startPause") startPause();
+  else if (action === "next") nextBlock();
+  else if (action === "mute") { if (VideoPip.isOpen()) VideoPip.toggleMute(); else { sounds.setMute(!sounds.mute()); refreshMute(); } }   // window open: like its 🔊 button
+  else if (action === "zoom") VideoPip.toggleZoom();
+  else if (action === "video") $("bVideo").click();
   else arcadeJoystick(action === "left" ? -1 : 1);                 // changing lanes: no action yet, only the halo
 }, true);
 document.addEventListener("keyup", (e) => {
@@ -602,6 +626,7 @@ function updateTexts() {
   write(b, label); b.disabled = l.state === "none";
   $("bFree").hidden = !(l.state === "finished" && captureTried);
   $("bStop").disabled = !(l.state === "running" || l.state === "pause");
+  $("bNext").disabled = !(l.state === "running" || l.state === "pause");
   $("ftp").disabled = l.state === "running" || l.state === "pause";
   write($("stateWorkout"), l.workout ? ({ ready: "ready", "running": "running", pause: "paused", finished: "finished" }[l.state]) + " · " + mmss(l.t) + " / " + mmss(l.workout.duration) : "no workout");
 }
@@ -681,7 +706,7 @@ function initFullScreen() {
 }
 function initModes() {
   modes.stroll = { obj: ModeStroll.create($("stroll"), { onBirds: () => { if (modeName === "stroll") sounds.play("birds"); }, onCar: () => { if (modeName === "stroll") sounds.play("car"); }, onCarPause: (p) => sounds.pauseCar(p) }), ready: false, loaded: false };
-  initSounds(); initSettings(); initZoom(); initFullScreen(); VideoPip.init({ button: $("bVideo"), values, memo, sounds, info, log, stroll: () => (modes.stroll && modes.stroll.obj) || null, refreshMute: () => refreshMute() });
+  initSounds(); initSettings(); initZoom(); initFullScreen(); VideoPip.init({ button: $("bVideo"), values, memo, sounds, info, log, stroll: () => (modes.stroll && modes.stroll.obj) || null, refreshMute: () => refreshMute(), startPause, nextBlock, keyName: (a) => nameKey(keys[a]) });
   modes.arcade = { obj: ModeArcade.create($("arcade")), ready: false, loaded: false };
   surface = memo.read("surface", "asphalt");
   if (!ModeStroll.SURFACES.some((s) => s[0] === surface)) surface = "asphalt";

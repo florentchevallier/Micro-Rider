@@ -51,6 +51,25 @@ t('gears: 1 → −4.5 %, 24 → +11.2 %', N.slopeOfGear(1) === -4.5 && N.slopeO
 t('gears: out-of-range brought back into 1..24', N.slopeOfGear(0) === -4.5 && N.slopeOfGear(99) === 11.2);
 t('gears: strictly increasing', (() => { for (let g = 1; g < 24; g++) if (!(N.slopeOfGear(g + 1) > N.slopeOfGear(g))) return false; return true; })());
 t('gears: at 200 W the speed drops as the gear goes up', (() => { const v = (g) => { const e = N.createState(); N.advance(e, 200, N.slopeOfGear(g), 600); return e.v; }; return v(1) > v(10) && v(10) > v(17) && v(17) > v(24) && v(24) > 1; })());
+// next block (S: 60 s, 60 s, 100 s ramp 100 -> 200 W, 30 s free = 250 s): the current block is cut, the clock does not move
+(() => {
+  const l = N.createPlayer(); l.load(S);
+  l.next(); t('next: nothing before Start', l.state === 'ready' && l.t === 0 && l.workout === S);
+  l.start(); l.advance(12); l.next();
+  const w = l.workout;
+  t('next: the clock does not move', l.state === 'running' && l.t === 12);
+  t('next: block 1 cut to 12 s, block 2 starts now', w.steps[0].dur === 12 && w.steps[1].t0 === 12 && N.targetA(w, 12).index === 1);
+  t('next: the workout is shorter by the 48 s skipped', w.duration === 202 && w.steps[3].t0 === 172);
+  t('next: the loaded workout is left whole', S.duration === 250 && S.steps[0].dur === 60);
+  l.next(); t('next: at the very start of a block, it is removed', l.workout.steps.length === 3 && N.targetA(l.workout, 12).index === 2 && l.workout.duration === 142);
+  l.advance(50); l.pause(); l.next();
+  const r = l.workout.steps[1];
+  t('next: paused, stays paused; the ramp stops at the power reached', l.state === 'pause' && l.t === 62 && r.dur === 50 && Math.abs(r.w1 - 150) < 1e-9 && N.targetA(l.workout, 62).index === 3);
+  l.resume(); l.advance(5); l.next(); t('next: from the last block, the workout is finished now', l.state === 'finished' && l.t === 67 && l.workout.duration === 67);
+  l.next(); t('next: nothing once finished', l.state === 'finished' && l.t === 67);
+  l.start(); t('next: Restart gives back the whole workout', l.workout === S && l.workout.duration === 250);
+  l.advance(5); l.next(); l.stop(); t('next: Stop gives back the whole workout', l.workout === S && l.state === 'ready');
+})();
 t('gears: the free setpoint carries the gear grade', N.createPlayer().setpoint(N.slopeOfGear(14)).slope === 3.2);
 t('stop: without pedaling on the flat, from 30 km/h to a stop in under 6 s', (() => { const e = N.createState(); e.v = 8.3; e.pSmooth = 0; N.advance(e, 0, 0, 6, false); return e.v === 0; })());
 t('stop: at −1 % (gear 8) too, and uphill', [-1, 0, 3].every((p) => { const e = N.createState(); e.v = 8; e.pSmooth = 0; N.advance(e, 0, p, 8, false); return e.v === 0; }));
