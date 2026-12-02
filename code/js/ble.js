@@ -33,7 +33,7 @@ function nameUuid(uuid) {
 
 const TR = {
   device: null, cp: null, connection: false, connect: false, control: false, resume: false,
-  ftms: null, power: null, prevPower: null, cadCrank: 0, tCrank: 0, last: 0,
+  ftms: null, power: null, prevPower: null, cadCrank: 0, tCrank: 0, last: 0, fcRelay: false,
   wait: null, file: Promise.resolve(), enVolume: false, sent: null, tSend: 0, tCheck: 0, failures: 0
 };
 const FC = { device: null, connection: false, connect: false, hr: null, last: 0 };
@@ -79,6 +79,7 @@ function read(now) {
     if (cad === undefined) cad = (now - TR.tCrank < 2500) ? TR.cadCrank : 0;
     r.power = fresh ? Math.max(0, pow || 0) : 0;
     r.cadence = fresh ? Math.max(0, cad || 0) : 0;
+    if (fresh && f.fc > 0) r.fc = f.fc;     // heart rate relayed by the trainer (strap paired with it); a sensor connected directly takes priority below
   }
   if (FC.connect) r.fc = (FC.hr && now - FC.last < 5000) ? FC.hr.fc : 0;
   // The cadence sensor, when connected, takes priority over the trainer cadence (which takes several turns to detect it).
@@ -174,7 +175,10 @@ async function openTrainer(device) {
   }
   if (!c[cannon(0x2ad2)] && !c[cannon(0x2a63)]) throw new Error("neither Indoor Bike Data nor Cycling Power: incompatible trainer");
   if (c[cannon(0x2ad2)]) await subscribe(c[cannon(0x2ad2)], "Indoor Bike Data", (dv) => {
-    try { TR.ftms = parseIndoorBike(dv); TR.last = performance.now(); } catch (e) { log("⚠ unreadable FTMS packet: " + hex(dv)); }
+    try {
+      TR.ftms = parseIndoorBike(dv); TR.last = performance.now();
+      if (TR.ftms.fc > 0 && !TR.fcRelay) { TR.fcRelay = true; log("Heart rate relayed by the trainer: " + TR.ftms.fc + " bpm (no separate sensor connection needed)."); }
+    } catch (e) { log("⚠ unreadable FTMS packet: " + hex(dv)); }
   });
   if (c[cannon(0x2a63)]) await subscribe(c[cannon(0x2a63)], "Cycling Power Measurement", (dv) => {
     try {
@@ -189,7 +193,7 @@ async function openTrainer(device) {
   });
   if (c[cannon(0x2ad9)]) { TR.cp = c[cannon(0x2ad9)]; await subscribe(TR.cp, "Control Point", responseControl); }
 
-  TR.connect = true;
+  TR.connect = true; TR.fcRelay = false;
   hooks.remember("trainer", device);
   hooks.trainerConnect();
   hooks.change();
