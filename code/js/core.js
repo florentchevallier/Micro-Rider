@@ -60,6 +60,7 @@ function advance(state, power, slopePct, dtTotal, pedaling = true, brake = false
 }
 
 // --- Power zones (% of FTP, Coggan 6-zone scale).
+const ZONE_COLORS = ["", "#858b9d", "#2bbbea", "#4bcd75", "#ffdc43", "#ff933b", "#fc585b"];   // zone 1 to 6 (index 0 unused), shared by the stroll strip and the video window
 const ZONES_MAX = [55, 75, 90, 105, 120];          // upper limits of zones 1 to 5; zone 6 is above
 function zoneOf(w, ftp) {
   const pct = Math.round(w / ftp * 10000) / 100;     // rounding: 137.5 / 250 must give exactly 55 %
@@ -179,6 +180,6 @@ function scaleTime(duration, t, opts) {
     return 1;
   }, cabinets: anim < 0.02 ? null : [tA, tB] };
 }
-scope.Core = { scaleTime, BRAKE, BOOST, triggerBoost, stateBoost, speedVirtual, STOP, GEARS, slopeDuGear, PHYS, stepPhysics, SMOOTHING_S, createState, advance, ZONES_MAX, zoneOf, buildWorkout, targetA, createPlayer };
+scope.Core = { scaleTime, BRAKE, BOOST, triggerBoost, stateBoost, speedVirtual, STOP, GEARS, slopeDuGear, PHYS, stepPhysics, SMOOTHING_S, createState, advance, ZONES_MAX, ZONE_COLORS, zoneOf, buildWorkout, targetA, createPlayer };
 if (typeof module !== "undefined") module.exports = scope.Core;
 })(typeof window === "undefined" ? globalThis : window);

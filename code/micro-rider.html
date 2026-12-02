@@ -70,6 +70,7 @@ input[type=range]{width:100%;accent-color:#64e1d4}
   <header>
     <h1>micro rider</h1>
     <button id="bFullScreen" aria-pressed="false" title="Show the page full screen (Esc to exit)">⤢ Full screen</button>
+    <button id="bVideo" aria-pressed="false" title="Keep a live training strip above your video">📺 Video mode</button>
     <button id="bSettings" aria-expanded="false" aria-controls="settings" title="Show or hide the settings (files, FTP, output, surface, sounds…) to leave more room for the animation">Settings ▾</button>
     <span class="volgen" style="display:flex;align-items:center;gap:6px"><button id="bMute" aria-pressed="false" title="Mute / unmute all sound">🔊</button><input type="range" id="volumeGeneral" min="0" max="100" style="width:80px" title="Master volume of Micro-Rider (all its sounds), without touching the computer volume or your video" aria-label="Master volume"></span>
     <span class="sep"></span>
@@ -214,6 +215,7 @@ input[type=range]{width:100%;accent-color:#64e1d4}
 <script src="js/games/cabinet-games.js"></script>
 <script src="js/mode-stroll.js"></script>
 <script src="js/mode-arcade.js"></script>
+<script src="js/video-pip.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>

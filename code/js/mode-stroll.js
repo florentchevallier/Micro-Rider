@@ -30,7 +30,7 @@ const FREQUENCIES_LIST = [["rare", "rare (6 to 12 min)"], ["normal", "now and th
 const CYCLISTS_LIST = [["boy", "boy"], ["woman", "woman"], ["both", "both"]];
 // Global realignment of each frame of the women's sheet (pixels of the 444 × 444 cell).
 const REALIGN_WOMAN = [[5, 0], [2, 0], [1, 0], [0, 0], [3, 2], [3, 1], [3, 2], [1, 2]];
-const COLORS_ZONES = ["", "#858b9d", "#2bbbea", "#4bcd75", "#ffdc43", "#ff933b", "#fc585b"];
+const COLORS_ZONES = Core.ZONE_COLORS;
 
 function loadImage(url) {
   return new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => no(new Error("image not found: " + url)); im.src = url; });

@@ -157,7 +157,8 @@ function create(opts) {
   };
   function effect(name) { if (!ctx || ctx.state !== "running" || !EFFECTS[name]) return false; try { EFFECTS[name](); return true; } catch (e) { return false; } }
   function setVolume(name, v) { volume[name] = clamp(v, 0, 1); memo.write("volume-" + name, String(volume[name])); if (ctx) ramp(bus[name].gain, volume[name] * LEVEL[name], 0.05); }
-  function setMute(m) { mute = !!m; memo.write("mute", mute ? "1" : "0"); if (ctx) ramp(master.gain, mute ? 0 : general, 0.05); }
+  function setMute(m, temporary) { mute = !!m; if (!temporary) memo.write("mute", mute ? "1" : "0");   // temporary: not remembered (video window)
+    if (ctx) ramp(master.gain, mute ? 0 : general, 0.05); }
   function setGeneral(v) { general = clamp(v, 0, 1); memo.write("volume-general", String(general)); if (ctx) ramp(master.gain, mute ? 0 : general, 0.05); }
 
   return { enable, update, play, effect, effects: () => Object.keys(EFFECTS), pauseCar, setVolume, setMute, setGeneral, general: () => general, volume: (n) => volume[n], mute: () => mute,

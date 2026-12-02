@@ -217,6 +217,14 @@ Application `micro-rider.html` (milestone 3): Stroll and Arcade modes, see the d
 - RPM / HR labels moved down (margin above), curves area reduced by 16 px; title+description text on one line (tooltip = full text).
 - Lead (not coded): several windows (see the exchange of 28/10) — main window owning the Bluetooth, child windows linked by postMessage/BroadcastChannel; Document Picture-in-Picture for the training strip always on top of a video.
 
+## r35 — Video mode: training strip over another tab
+- The `📺 Video mode` button opens a Document Picture-in-Picture window (`js/video-pip.js`): A shows the active block's target power, zone and remaining time; B shows live power, speed, cadence and heart rate; C shows the full workout plan as zone-colored blocks with a moving cursor. The main page keeps owning Bluetooth and the workout; the window is fed by the existing worker-paced tick (`VideoPip.update`), so it is not slowed down when the page is in a background tab.
+- Micro-Rider does not embed or proxy any video: provider playback and DRM stay with the provider. Requires a desktop browser with Document Picture-in-Picture (Chrome, Edge); elsewhere the button is disabled.
+- Top right of the window: `🔊/🔇` mute and `🔍` zoom. **Sound**: opening the window mutes the sounds *temporarily* (`setMute(true, true)`: nothing stored); closing it restores them, unless the sound was already muted before, or the mute was changed by hand in the main page meanwhile (the stored value then differs). The mute button of the window is temporary too.
+- **Zoom**: `🔍` applies to graph C the same non-linear time scale as the main workout graph (`Core.scaleTime`, same zoom-width setting, eased in and out in about 0.8 s). Off by default; the choice is remembered (`micro-rider.video-zoom`).
+- Zone labels (`Z1`…`Z6`) are drawn inside the blocks (white with a dark outline), only when the block is wide and tall enough; zone colors come from `Core.ZONE_COLORS`, shared with the stroll strip.
+- Test: `tests/e2e_video_mode.py` (Chromium already has the real API, so the test installs its mock with `Object.defineProperty`).
+
 ## r20 — Cabinet games: Chain Four (standalone prototype)
 - **Principle**: the mini-games are turn-based, with no time limit and no link to the effort (no lock by zone, no watt "energy", no AI following the zone: ideas set aside). Game saved, resumed as is.
 - **Inputs** (`js/games/inputs.js`): common actions up/down/left/right (d-pad), a (Enter/Space), b (Backspace), menu (Esc). "+" / "-" remain the gears. Later: Zwift controller (d-pad + 4 buttons) wired to the same actions.

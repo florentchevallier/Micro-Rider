@@ -50,6 +50,7 @@ let ride = Ride.create(), lastSecondRec = -1, confirmNew = null;
 let gear = Core.GEARS.default;                         // virtual gear, 1 to 24
 let modeName = "stroll", arcadeOpen = false, cabinetGames = null, inputs = null, surface = "asphalt", cyclists = "boy", car = "rare", zoomPart = 0.5;
 const modes = {};
+let refreshMute = () => {};   // set by initSounds: refreshes the mute buttons of the page
 
 // ---------------- log and messages ----------------
 const rows = [];
@@ -549,6 +550,7 @@ function tick() {
   BLE.updateSetpoint(setpoint, now);
   if (setpointErg !== (setpoint.mode === "erg")) { setpointErg = setpoint.mode === "erg"; updateGear(); }
   updateTexts();
+  if (VideoPip.isOpen()) VideoPip.update(values());
 }
 
 // ---------------- display ----------------
@@ -653,7 +655,7 @@ function initSounds() {
   $("volumeGeneral").value = String(Math.round(sounds.general() * 100));
   $("volumeGeneral").addEventListener("input", (e) => sounds.setGeneral(Number(e.target.value) / 100));
   const updateMute = () => { $("volumeGeneral").style.opacity = sounds.mute() ? "0.4" : ""; $("bMute").textContent = sounds.mute() ? "🔇" : "🔊"; $("bMute").setAttribute("aria-pressed", String(sounds.mute())); };
-  $("bMute").addEventListener("click", () => { sounds.setMute(!sounds.mute()); updateMute(); }); updateMute();
+  $("bMute").addEventListener("click", () => { sounds.setMute(!sounds.mute()); updateMute(); }); updateMute(); refreshMute = updateMute;
   setInterval(() => { const S = values(); sounds.update(0.1, { cadence: S.cadenceAnim, speedKmh: S.speedKmh }); }, 100);   // independent of the display
 }
 // Collapsible settings: the top bar keeps only the essentials (workout, gear, brake, boost); the rest opens on demand.
@@ -679,7 +681,7 @@ function initFullScreen() {
 }
 function initModes() {
   modes.stroll = { obj: ModeStroll.create($("stroll"), { onBirds: () => { if (modeName === "stroll") sounds.play("birds"); }, onCar: () => { if (modeName === "stroll") sounds.play("car"); }, onCarPause: (p) => sounds.pauseCar(p) }), ready: false, loaded: false };
-  initSounds(); initSettings(); initZoom(); initFullScreen();
+  initSounds(); initSettings(); initZoom(); initFullScreen(); VideoPip.init({ button: $("bVideo"), values, memo, sounds, Core, mmss, info, log, zoomPart: () => zoomPart, refreshMute: () => refreshMute() });
   modes.arcade = { obj: ModeArcade.create($("arcade")), ready: false, loaded: false };
   surface = memo.read("surface", "asphalt");
   if (!ModeStroll.SURFACES.some((s) => s[0] === surface)) surface = "asphalt";
