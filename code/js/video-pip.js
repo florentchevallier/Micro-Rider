@@ -2,14 +2,13 @@
 /* =====================================================================
    VIDEO MODE: a small always-on-top window (Document Picture-in-Picture) that keeps the training
    data visible above another tab or window, for example while watching a video.
-   It shows the three information blocks of the Micro-Rider page, drawn by the very same code
-   (ModeStroll.renderPart), so they always look like the page:
-     - the WORKOUT block (target power, zone, remaining time),
-     - the bar (power, cadence, speed, heart rate, gear),
-     - the graph (the workout plan with live curves, or the free ride graph).
-   Their arrangement follows the shape of the window: one wide line or two rows,
-   whichever gives the largest drawing (see bestLayout).
-   Top right of the window: 🔊/🔇 mute and 🔍 zoom (the zoom of the graph, off by default, remembered).
+   It is drawn by the code of the page (ModeStroll.renderPart), in a compact form made for this window:
+     - the WORKOUT block (target and zone, large remaining time), only when a workout is loaded,
+     - the live values (power, speed, cadence, heart rate, ERG / gear), in the grid giving the largest figures,
+     - the graph (the workout plan with live curves, or the free ride graph), without legends, taking all the remaining room.
+   Two arrangements, chosen from the shape of the window (see bestLayout): "stacked" (block and values on top,
+   graph below over the whole width) or "row" (everything on one line, for a very wide and low window).
+   Left of the block: 🔊/🔇 mute and 🔍 zoom (the zoom of the graph, off by default, remembered).
    Opening the window mutes the sounds (temporarily: nothing is remembered); closing it restores them,
    unless the mute was changed by hand in the meantime.
    The page keeps owning Bluetooth and the workout: update(S) is called by its worker-paced tick.
@@ -22,17 +21,16 @@ let pip = null, F = null;             // window and its elements
 let zoomOn = false, zoomAnim = 0, lastUpdate = 0;
 let mutedByVideo = false;
 
-const BACKGROUND = "#081326", GAP = 10, MARGIN = 6;
+const BACKGROUND = "#081326", GAP = 8, MARGIN = 6;   // CSS pixels
+const TOOLS = 40;                                     // width kept on the left for the two buttons (CSS pixels)
 
 const CSS = `
   *{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;background:${BACKGROUND};color:#e8f3ff;font:14px system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
-  main{height:100%;padding:6px;display:flex;gap:6px}
-  .view{flex:1;min-width:0;min-height:0}
-  canvas{width:100%;height:100%;display:block}
-  .tools{display:flex;flex-direction:column;gap:6px;align-items:flex-start}
-  .tool{width:38px;height:38px;border:1px solid #2f4663;border-radius:8px;background:#10243e;color:#e8f3ff;font-size:17px;cursor:pointer;padding:0}
+  main{position:relative;width:100%;height:100%}
+  canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+  .tools{position:absolute;display:flex;flex-direction:column;gap:4px}
+  .tool{width:34px;height:34px;border:1px solid #2f4663;border-radius:8px;background:#10243e;color:#e8f3ff;font-size:16px;cursor:pointer;padding:0;line-height:1}
   .tool:hover{background:#17335a}.tool[aria-pressed="true"]{background:#1d4a7a;border-color:#63e5de}
-  @media (max-height:130px){.tools{flex-direction:row}.tool{width:30px;height:30px;font-size:14px}}
 `;
 
 function isOpen() { return !!(pip && !pip.closed && F); }
@@ -46,36 +44,66 @@ function refreshTools() {
   F.zoom.title = zoomOn ? "Workout zoom is on: click to see the whole workout" : "Workout zoom is off: click to magnify the next minutes";
 }
 
-// Arrangements of the three blocks. Sizes are in the units of the page's canvas (see ModeStroll.renderPart):
-// the block keeps its size, the bar and the graph are stretched to fill the window. MIN = smallest size of each block.
-const MIN = { block: [204, 136], bar: [740, 64], strip: [960, 118] };     // the graph is 1200 × 158 on the page; it may shrink a little
-function layouts() {
-  const [bw, bh] = MIN.block, [uw] = MIN.bar, [sw, sh] = MIN.strip;
-  return [
-    { name: "two-rows", minW: Math.max(bw + GAP + uw, sw), minH: bh + GAP + sh },       // block and bar on top, graph below: the shape of the page
-    { name: "row", minW: bw + GAP + uw + GAP + sw, minH: Math.max(bh, sh) },            // everything on one wide line
-  ];
-}
+// Arrangement of the window, in CSS pixels. Each part has its own scale (CSS pixels per unit of the page's canvas,
+// see ModeStroll.renderPart): the block as large as its room allows, the values in the grid giving the largest figures
+// in the room left beside it (spread over it), the graph as large as its smallest size allows (see stripScale).
+const BLOCK = [204, 136];        // WORKOUT block (status, target and zone, remaining time)
+const STRIP_MIN = [800, 100];    // smallest graph, in units
+const STRIP_MAX_SCALE = 1.5;     // the texts of the graph at most 1.5 × their size on the page
+const TOP_SHARE = 0.5;           // "stacked": the top row (block and values) takes at most this share of the height, the graph keeps the rest
+const BLOCK_SHARE = 0.4;         // the block takes at most this share of the width beside the buttons
+const ROW_RATIO = 5;             // "row" only for a window at least 5 times wider than tall (a band above or under a video)
 
-// The arrangement giving the largest scale in a box of width × height, with the size of each block in page units.
-function bestLayout(width, height) {
-  const aw = width - 2 * MARGIN, ah = height - 2 * MARGIN;
+// The grid of values (1 to 5 columns) giving the largest figures in a box of w × h: { cols, scale, size }.
+function fitValues(w, h, valuesSize) {
   let best = null;
-  for (const l of layouts()) {
-    const scale = Math.min(aw / l.minW, ah / l.minH);
-    if (!best || scale > best.scale + 1e-9) best = Object.assign({ scale }, l);
+  for (let cols = 1; cols <= 5; cols++) {
+    const size = valuesSize(cols), scale = Math.min(w / size[0], h / size[1]);
+    if (!best || scale > best.scale + 1e-9) best = { cols, scale, size };
   }
-  const [bw, bh] = MIN.block, [uw, uh] = MIN.bar, [sw, sh] = MIN.strip;
-  const W = aw / best.scale, H = ah / best.scale, at = {}, size = { block: [bw, bh] };
-  if (best.name === "two-rows") {     // the bar takes the width left on the top row; the graph takes all the remaining height
-    size.bar = [W - bw - GAP, uh]; size.strip = [W, H - bh - GAP];
-    at.block = [0, 0]; at.bar = [bw + GAP, (bh - uh) / 2]; at.strip = [0, bh + GAP];
-  } else {                            // the graph takes most of the extra width, the bar the rest; both centered vertically
-    const extra = W - best.minW;
-    size.bar = [uw + extra * 0.3, uh]; size.strip = [sw + extra * 0.7, Math.max(sh, H)];
-    at.block = [0, (H - bh) / 2]; at.bar = [bw + GAP, (H - uh) / 2]; at.strip = [bw + GAP + size.bar[0] + GAP, (H - size.strip[1]) / 2];
+  return best;
+}
+// "stacked": [buttons][block][values] on top, the graph below over the whole width.
+function stacked(aw, ah, withBlock, valuesSize) {
+  const topH = TOP_SHARE * ah, room = aw - TOOLS, l = { name: "stacked", at: {}, size: {}, scales: {} };
+  let x = TOOLS, h = topH;
+  if (withBlock) {
+    const s = Math.min(BLOCK_SHARE * room / BLOCK[0], topH / BLOCK[1]);
+    l.at.block = [x, 0]; l.size.block = BLOCK; l.scales.block = s; h = BLOCK[1] * s; x += BLOCK[0] * s + GAP;
   }
-  return Object.assign(best, { W, H, size, at });
+  const v = fitValues(aw - x, h, valuesSize);
+  if (!withBlock) h = v.size[1] * v.scale;   // the top row shrinks to its content: the graph gets the rest
+  // the values get all the room beside the block (their columns and rows are spread over it)
+  l.at.values = [x, 0]; l.size.values = [(aw - x) / v.scale, h / v.scale]; l.scales.values = v.scale; l.cols = v.cols;
+  const stripY = h + GAP;
+  l.at.strip = [0, stripY]; l.size.strip = [aw, ah - stripY];
+  l.tools = [0, 0, h];
+  return l;
+}
+// "row": [buttons][block][values][graph] on one line, the graph takes all the remaining width and the whole height.
+function row(aw, ah, withBlock, valuesSize) {
+  const l = { name: "row", at: {}, size: {}, scales: {} };
+  let best = null;
+  for (const cols of [1, 2]) {    // values in 1 or 2 columns, same scale as the block; the graph keeps at least its smallest width
+    const v = valuesSize(cols), leftW = (withBlock ? BLOCK[0] : 0) + v[0], gaps = TOOLS + (withBlock ? GAP : 0) + GAP;
+    const s = Math.min(ah / Math.max(withBlock ? BLOCK[1] : 0, v[1]), (aw - gaps) / (leftW + STRIP_MIN[0]));
+    if (!best || s > best.s + 1e-9) best = { s, cols, v };
+  }
+  const { s, cols, v } = best;
+  let x = TOOLS;
+  if (withBlock) { l.at.block = [x, (ah - BLOCK[1] * s) / 2]; l.size.block = BLOCK; l.scales.block = s; x += BLOCK[0] * s + GAP; }
+  l.at.values = [x, (ah - v[1] * s) / 2]; l.size.values = v; l.scales.values = s; l.cols = cols; x += v[0] * s + GAP;
+  l.at.strip = [x, 0]; l.size.strip = [aw - x, ah];
+  l.tools = [0, 0, ah];
+  return l;
+}
+// Scale of the graph in a box of w × h CSS pixels: as large as the smallest graph allows, within STRIP_MAX_SCALE.
+const stripScale = (w, h) => Math.min(STRIP_MAX_SCALE, w / STRIP_MIN[0], h / STRIP_MIN[1]);
+// The arrangement for a window of width × height (CSS pixels); withBlock: a workout is loaded.
+// Comparing the sizes of the figures was tried and dropped: it gave "row" for small windows of ordinary shape, with tiny figures.
+function bestLayout(width, height, withBlock, valuesSize) {
+  const aw = width - 2 * MARGIN, ah = height - 2 * MARGIN;
+  return width >= ROW_RATIO * height ? row(aw, ah, withBlock, valuesSize) : stacked(aw, ah, withBlock, valuesSize);
 }
 
 function update(S) {
@@ -101,12 +129,26 @@ function draw(S) {
     canvas.dataset.layout = "none";
     return;
   }
-  const l = bestLayout(width, height);
-  canvas.dataset.layout = l.name;
-  for (const part of ["block", "bar", "strip"]) {
-    const [x, y] = l.at[part], [w, h] = l.size[part];
-    stroll.renderPart(part, g, S, { x: MARGIN + x * l.scale, y: MARGIN + y * l.scale, w: w * l.scale, h: h * l.scale }, { zoom: zoomAnim, size: [w, h] });
+  const withBlock = !!(S.player && S.player.workout);
+  const l = bestLayout(width, height, withBlock, stroll.valuesSize);
+  canvas.dataset.layout = l.name; canvas.dataset.cols = String(l.cols);
+  for (const part of ["block", "values", "strip"]) {
+    if (!l.at[part]) continue;
+    const [x, y] = l.at[part];
+    let dest, size;
+    if (part === "strip") { const [w, h] = l.size.strip, k = stripScale(w, h); dest = { x: MARGIN + x, y: MARGIN + y, w, h }; size = [w / k, h / k]; }   // CSS pixels → units
+    else { size = l.size[part]; dest = { x: MARGIN + x, y: MARGIN + y, w: size[0] * l.scales[part], h: size[1] * l.scales[part] }; }
+    stroll.renderPart(part, g, S, dest, { zoom: zoomAnim, size, video: true, cols: l.cols });
   }
+  placeTools(l);
+}
+
+// The two buttons, stacked left of the block (or of the values); smaller if the height is short, side by side if very short.
+function placeTools(l) {
+  const [x, y, h] = l.tools, side = Math.max(20, Math.min(34, Math.floor((h - 4) / 2))), horizontal = h < 2 * 20 + 4;
+  const t = F.tools.style;
+  t.left = (MARGIN + x) + "px"; t.top = (MARGIN + y) + "px"; t.flexDirection = horizontal ? "row" : "column";
+  for (const b of [F.mute, F.zoom]) { b.style.width = b.style.height = side + "px"; b.style.fontSize = Math.round(side * 0.47) + "px"; }
 }
 
 function build(w) {
@@ -114,14 +156,13 @@ function build(w) {
   doc.title = "Micro-Rider · Training overlay";
   const style = doc.createElement("style"); style.textContent = CSS;
   const el = (tag, cls, text) => { const e = doc.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
-  const main = el("main"), view = el("div", "view"), canvas = doc.createElement("canvas");
+  const main = el("main"), canvas = doc.createElement("canvas");
   canvas.setAttribute("aria-label", "Micro-Rider training data: workout block, live values and workout graph");
-  view.append(canvas);
   const tools = el("div", "tools"), mute = el("button", "tool"), zoom = el("button", "tool", "🔍");
   mute.type = zoom.type = "button"; mute.id = "pipMute"; zoom.id = "pipZoom";
   tools.append(mute, zoom);
-  main.append(view, tools); doc.head.append(style); doc.body.replaceChildren(main);
-  return { canvas, mute, zoom };
+  main.append(canvas, tools); doc.head.append(style); doc.body.replaceChildren(main);
+  return { canvas, tools, mute, zoom };
 }
 
 function release(w) {

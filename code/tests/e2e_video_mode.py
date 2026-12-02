@@ -1,4 +1,4 @@
-# Video mode: floating window (Document Picture-in-Picture) with the three blocks of the page, mute and zoom buttons.
+# Video mode: floating window (Document Picture-in-Picture): WORKOUT block, live values (with ERG / gear) in a grid, graph without legends; mute and zoom buttons on the left.
 # Chromium has the real API, so the test replaces it with a mock that opens an ordinary popup.
 from playwright.sync_api import sync_playwright
 
@@ -38,27 +38,59 @@ with sync_playwright() as p:
     texts = lambda: pw.evaluate("window.__texts")
     clear = lambda: pw.evaluate("window.__texts.length = 0")
     layout = lambda: pip("d.querySelector('canvas').dataset.layout")
-    check("window: one canvas and the tools column", pip("!!d.querySelector('.tools') && d.querySelectorAll('canvas').length") == 1 and pip("d.querySelectorAll('.tool').length") == 2)
+    check("window: one canvas and the two buttons", pip("!!d.querySelector('.tools') && d.querySelectorAll('canvas').length") == 1 and pip("d.querySelectorAll('.tool').length") == 2)
+    tools_left = lambda: pip("(() => { const t = d.querySelector('.tools').getBoundingClientRect(); return t.left < 12 && t.top < 12; })()")
+    check("buttons in the top left corner", tools_left())
     check("button pressed", page.get_attribute("#bVideo", "aria-pressed") == "true")
 
     # content: no workout yet, then a workout; the three blocks are the ones of the page
     clear(); page.wait_for_timeout(500); t = texts()
-    check("bar: live values", "150 W" in t and any(x.startswith("♥ 130") for x in t), t[-12:])
-    check("graph: free ride without a workout", "FREE RIDE" in t and "−10 min" in t, t[-12:])
+    check("values: live values", "150 W" in t and "♥ 130" in t and any(x.endswith(" RPM") for x in t) and any(x.endswith(" KM/H") for x in t), t[-12:])
+    check("values: the gear is among them", any(x.startswith("R ") and x.endswith("/24") for x in t), t[-12:])
+    check("graph: free ride without a workout, no legend", "FREE RIDE" in t and "−10 min" in t and not any("(last 10 min)" in x for x in t), t[-12:])
+    check("no workout: no WORKOUT block", not any(x.startswith("WORKOUT") for x in t), t[-12:])
     page.select_option("#workout", "trial"); page.wait_for_timeout(400); clear(); page.wait_for_timeout(500); t = texts()
-    check("workout loaded: its block (ready) and its plan, not the free ride", "WORKOUT · READY" in t and "FREE RIDE" not in t and "Z1" in t, t[-14:])
+    check("workout loaded: its block (ready) and its plan, not the free ride", "WORKOUT · READY" in t and "FREE RIDE" not in t and "100 W · Z1" in t and "3:30" in t, t[-14:])
     page.click("#bStart"); page.wait_for_timeout(600); clear(); page.wait_for_timeout(500); t = texts()
-    check("running: block says RUNNING, 100 W target, zone 1", "WORKOUT · RUNNING" in t and "100 W" in t and "ZONE 1" in t, t[-14:])
+    check("running: block says RUNNING, 100 W target and zone 1 on one line", "WORKOUT · RUNNING" in t and "100 W · Z1" in t, t[-14:])
+    check("ERG among the values (ERG workout)", "ERG 100%" in t, t[-14:])
+    check("graph without legends (no 'white: power', no zone squares)", not any(x.startswith("white: power") for x in t) and "Z3" not in t, t[-14:])
+
+    # blinking remaining time: last 10 s of a block; first half of each second in the zone color (white from zone 4), second half in red
+    blink = page.evaluate("""(() => {
+      const S0 = MR.values(), c = document.createElement('canvas'); c.width = 400; c.height = 300;
+      const g = c.getContext('2d'), seen = [], f = g.fillText;
+      g.fillText = function (t, ...a) { seen.push([String(t), g.globalAlpha, g.fillStyle]); return f.call(this, t, ...a); };
+      const at = (se, t, state) => { seen.length = 0; const S = Object.assign({}, S0, { player: { workout: se, state, t } }); MR.stroll().renderPart('block', g, S, { x: 0, y: 0, w: 204, h: 136 }, { video: true, size: [204, 136] }); return seen.find((x) => /^\\d+:\\d\\d$/.test(x[0])); };
+      const se = S0.player.workout, e1 = se.steps[0], end1 = e1.t0 + e1.dur;
+      const zone = (e) => Core.zoneOf((e.w0 + e.w1) / 2, se.ftp);
+      g.fillStyle = Core.ZONE_COLORS[1]; const z1 = g.fillStyle;   // the color of zone 1, as the canvas writes it
+      return { z1, zone1: zone(e1), visible: at(se, end1 - 5.7, 'running'), red: at(se, end1 - 5.2, 'running'), early: at(se, end1 - 20.2, 'running'), paused: at(se, end1 - 5.2, 'pause') };
+    })()""")
+    check("blink: first half of the second in the zone color (zone 1)", blink["zone1"] == 1 and blink["visible"][2] == blink["z1"] and blink["visible"][1] == 1, blink)
+    check("blink: second half in red", blink["red"][2] == "#ff3b3b" and blink["red"][1] == 1, blink)
+    check("no blink earlier in the block", blink["early"][2] == blink["z1"], blink)
+    check("no blink while paused", blink["paused"][2] == blink["z1"], blink)
+    # zone 4 or more: white instead of the zone color (a step at 90 % of the FTP or more, built from the loaded workout)
+    hi = page.evaluate("""(() => {
+      const S0 = MR.values(), base = S0.player.workout, w = base.ftp * 1.0;
+      const se = Object.assign({}, base, { steps: [Object.assign({}, base.steps[0], { w0: w, w1: w })] });
+      const c = document.createElement('canvas'), g = c.getContext('2d'), seen = [], f = g.fillText;
+      g.fillText = function (t, ...a) { seen.push([String(t), g.fillStyle]); return f.call(this, t, ...a); };
+      const e = se.steps[0], at = (t) => { seen.length = 0; MR.stroll().renderPart('block', g, Object.assign({}, S0, { player: { workout: se, state: 'running', t } }), { x: 0, y: 0, w: 204, h: 136 }, { video: true, size: [204, 136] }); return seen.find((x) => /^\\d+:\\d\\d$/.test(x[0])); };
+      return { zone: Core.zoneOf(w, se.ftp), visible: at(e.t0 + e.dur - 5.7), red: at(e.t0 + e.dur - 5.2) };
+    })()""")
+    check("blink from zone 4: white, then red", hi["zone"] >= 4 and hi["visible"][1] == "#ffffff" and hi["red"][1] == "#ff3b3b", hi)
 
     # arrangement follows the shape of the window, and the blocks are stretched to fill it
     def fill():
         return pip("(() => { const c = d.querySelector('canvas'), a = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let x0 = c.width, x1 = -1, y0 = c.height, y1 = -1;"
                    " for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) { const i = (y * c.width + x) * 4; if (Math.abs(a[i] - 8) + Math.abs(a[i + 1] - 19) + Math.abs(a[i + 2] - 38) > 20) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }"
                    " return { w: (x1 - x0 + 1) / c.width, h: (y1 - y0 + 1) / c.height }; })()")
-    for (w, h, name) in [(900, 260, "two-rows"), (1900, 110, "row"), (600, 700, "two-rows"), (1300, 200, "two-rows")]:
+    for (w, h, name) in [(550, 175, "stacked"), (900, 260, "stacked"), (1900, 110, "row"), (600, 700, "stacked"), (1300, 200, "row")]:
         pw.set_viewport_size({"width": w, "height": h}); page.wait_for_timeout(700)
         f = fill()
-        check("%d × %d: %s, drawing fills the window" % (w, h, name), layout() == name and f["w"] > 0.92 and f["h"] > 0.8, (layout(), f))
+        check("%d × %d: %s, drawing fills the window, buttons top left" % (w, h, name), layout() == name and f["w"] > 0.92 and f["h"] > 0.8 and tools_left(), (layout(), f))
     pw.set_viewport_size({"width": 900, "height": 260}); page.wait_for_timeout(600)
 
     # sound: muted while open, temporarily
@@ -74,7 +106,7 @@ with sync_playwright() as p:
 
     # zoom of the graph
     page.click("#bStart"); page.wait_for_timeout(300); page.select_option("#workout", "demo"); page.wait_for_timeout(700)
-    # the graph only (lower half of the window): the bar above it shows live numbers that keep changing
+    # the graph only (lower part of the window): the values above it keep changing
     shot = lambda: pip("(() => { const c = d.querySelector('canvas'), t = d.createElement('canvas'); t.width = c.width; t.height = Math.round(c.height * 0.45); t.getContext('2d').drawImage(c, 0, -Math.round(c.height * 0.55)); return t.toDataURL(); })()")
     zoom_state = lambda: pip("d.querySelector('#pipZoom').getAttribute('aria-pressed')")
     check("zoom off by default", zoom_state() == "false")
