@@ -38,7 +38,7 @@ const input = { power: 0, cadence: 0, fc: 0 };
 const player = Core.createPlayer();
 const sim = { power: 150, cadence: 85, fc: 130, followTarget: false };
 let history = [], pauseAuto = false, lastSecond = -1;
-let captureScreen = null, finishedLe = null, captureTentee = false;   // screenshot taken ~3.5 s after a workout ends (zoom back to the full view)
+let captureScreen = null, finishedAt = null, captureTried = false;   // screenshot taken ~3.5 s after a workout ends (zoom back to the full view)
 let historyFree = [], lastSecFree = -1;       // rolling trace (one sample per second) for the "free ride" graph, independent of the workout
 let defs = {}, defCurrent = null;
 let setpointErg = false;
@@ -338,7 +338,7 @@ function flash(id, cls = "flash", ms = 180) {
 function updateGear() {
   const html = setpointErg ? "ERG " + (100 + adjustErg) + "<small> %</small>" : gear + "<small>/" + Core.GEARS.max + "</small>";
   if ($("gear").innerHTML !== html) $("gear").innerHTML = html;
-  const p = Core.slopeDuGear(gear);
+  const p = Core.slopeOfGear(gear);
   $("gear").title = setpointErg ? "ERG target at " + (100 + adjustErg) + " % of the workout (− and +: " + STEP_ERG + " % per notch)"
     : "Simulated slope: " + (p > 0 ? "+" : "") + String(p) + " %";
   $("groupGear").classList.toggle("erg", setpointErg);
@@ -358,7 +358,7 @@ function setGear(g, source) {
   const n = Math.min(Core.GEARS.max, Math.max(Core.GEARS.min, g));
   if (n === gear) return false;
   gear = n; updateGear();
-  const p = Core.slopeDuGear(n);
+  const p = Core.slopeOfGear(n);
   log("Gear " + n + "/" + Core.GEARS.max + " (simulated slope " + (p > 0 ? "+" : "") + String(p) + " %), " + source + ".");
   return true;
 }
@@ -528,13 +528,13 @@ function tick() {
   input.fc = r.fc !== undefined ? r.fc : sim.fc;
 
   record(now);
-  const slope = Core.slopeDuGear(gear), cons = player.setpoint(slope);
+  const slope = Core.slopeOfGear(gear), cons = player.setpoint(slope);
   const pedaling = input.power >= 5 || input.cadence >= 5;
   Core.advance(state, input.power, cons.mode === "free" ? cons.slope : 0, dt, pedaling, brake);
   updateBoost();
   player.advance(dt);
-  if (player.state === "finished") { if (finishedLe === null) finishedLe = performance.now(); else if (!captureTentee && performance.now() - finishedLe > 3500) takeCapture(); }
-  else { finishedLe = null; captureTentee = false; }
+  if (player.state === "finished") { if (finishedAt === null) finishedAt = performance.now(); else if (!captureTried && performance.now() - finishedAt > 3500) takeCapture(); }
+  else { finishedAt = null; captureTried = false; }
   if (player.state === "running") {                              // trace of the real power, once per second
     const s = Math.floor(player.t);
     if (s !== lastSecond) { lastSecond = s; history.push({ t: player.t, w: input.power, c: input.cadence, f: input.fc }); }
@@ -580,7 +580,7 @@ function values() {
 }
 // Screenshot (animation + graph: the whole canvas) at the end of a workout, kept in memory until the next one.
 function takeCapture() {
-  captureTentee = true;
+  captureTried = true;
   const nameWorkout = player.workout ? String(player.workout.name || "workout") : "workout", d = new Date(), z = (x) => String(x).padStart(2, "0");
   const slug = nameWorkout.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "workout";
   const name = "micro-rider-" + slug + "-" + d.getFullYear() + "-" + z(d.getMonth() + 1) + "-" + z(d.getDate()) + "-" + z(d.getHours()) + z(d.getMinutes()) + ".png";
@@ -593,14 +593,14 @@ $("bCapture").addEventListener("click", () => {
   const url = URL.createObjectURL(captureScreen.blob), a = document.createElement("a"); a.href = url; a.download = captureScreen.name; document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000); log("Screenshot saved: " + captureScreen.name);
 });
-$("bFree").addEventListener("click", () => { resetErg(); player.stop(); history = []; pauseAuto = false; log("Back to free ride."); updateTexts(); });
+$("bFree").addEventListener("click", () => { resetErg(); pauseAuto = false; $("workout").value = ""; $("workout").dispatchEvent(new Event("change")); log("Workout unloaded: back to free ride."); });
 
 function updateTexts() {
   const l = player, b = $("bStart");
   const label = { none: "Start", ready: "Start", "running": "Pause", pause: "Resume", finished: "Restart" }[l.state];
   const write = (el, t) => { if (el.textContent !== t) el.textContent = t; };       // only write into the page if the text changes
   write(b, label); b.disabled = l.state === "none";
-  $("bFree").hidden = !(l.state === "finished" && captureTentee);
+  $("bFree").hidden = !(l.state === "finished" && captureTried);
   $("bStop").disabled = !(l.state === "running" || l.state === "pause");
   $("ftp").disabled = l.state === "running" || l.state === "pause";
   write($("stateWorkout"), l.workout ? ({ ready: "ready", "running": "running", pause: "paused", finished: "finished" }[l.state]) + " · " + mmss(l.t) + " / " + mmss(l.workout.duration) : "no workout");
@@ -681,7 +681,7 @@ function initFullScreen() {
 }
 function initModes() {
   modes.stroll = { obj: ModeStroll.create($("stroll"), { onBirds: () => { if (modeName === "stroll") sounds.play("birds"); }, onCar: () => { if (modeName === "stroll") sounds.play("car"); }, onCarPause: (p) => sounds.pauseCar(p) }), ready: false, loaded: false };
-  initSounds(); initSettings(); initZoom(); initFullScreen(); VideoPip.init({ button: $("bVideo"), values, memo, sounds, Core, mmss, info, log, zoomPart: () => zoomPart, refreshMute: () => refreshMute() });
+  initSounds(); initSettings(); initZoom(); initFullScreen(); VideoPip.init({ button: $("bVideo"), values, memo, sounds, info, log, stroll: () => (modes.stroll && modes.stroll.obj) || null, refreshMute: () => refreshMute() });
   modes.arcade = { obj: ModeArcade.create($("arcade")), ready: false, loaded: false };
   surface = memo.read("surface", "asphalt");
   if (!ModeStroll.SURFACES.some((s) => s[0] === surface)) surface = "asphalt";

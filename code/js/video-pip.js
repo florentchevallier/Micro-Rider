@@ -2,11 +2,14 @@
 /* =====================================================================
    VIDEO MODE: a small always-on-top window (Document Picture-in-Picture) that keeps the training
    data visible above another tab or window, for example while watching a video.
-     A: target power, zone and remaining time of the current block
-     B: live power, speed, cadence and heart rate
-     C: the whole workout (zone-colored blocks) with a cursor; the 🔍 button applies the same non-linear
-        zoom as the main workout graph (Core.scaleTime)
-   Top right of the window: 🔊/🔇 mute and 🔍 zoom.
+   It shows the three information blocks of the Micro-Rider page, drawn by the very same code
+   (ModeStroll.renderPart), so they always look like the page:
+     - the WORKOUT block (target power, zone, remaining time),
+     - the bar (power, cadence, speed, heart rate, gear),
+     - the graph (the workout plan with live curves, or the free ride graph).
+   Their arrangement follows the shape of the window: one wide line or two rows,
+   whichever gives the largest drawing (see bestLayout).
+   Top right of the window: 🔊/🔇 mute and 🔍 zoom (the zoom of the graph, off by default, remembered).
    Opening the window mutes the sounds (temporarily: nothing is remembered); closing it restores them,
    unless the mute was changed by hand in the meantime.
    The page keeps owning Bluetooth and the workout: update(S) is called by its worker-paced tick.
@@ -19,34 +22,17 @@ let pip = null, F = null;             // window and its elements
 let zoomOn = false, zoomAnim = 0, lastUpdate = 0;
 let mutedByVideo = false;
 
+const BACKGROUND = "#081326", GAP = 10, MARGIN = 6;
+
 const CSS = `
-  *{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;background:#081326;color:#e8f3ff;font:14px system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
-  main{height:100%;padding:8px 10px;display:grid;grid-template-rows:92px minmax(0,1fr);gap:7px}
-  .top{min-width:0;display:grid;grid-template-columns:minmax(190px,.8fr) minmax(0,2fr) 38px;gap:8px}
-  .current,.rider,.plan{min-width:0;border:1px solid #2f4663;border-radius:8px;background:#10243e}
-  .current{padding:7px 10px;display:grid;grid-template-rows:16px 1fr;gap:4px}
-  .section-title,.plan-title{font-size:10px;color:#9db4d0;font-weight:700;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap}
-  .current-heading{display:flex;justify-content:space-between;gap:8px}
-  .state{font-size:10px;color:#63e5de}
-  .block-info{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:12px;min-width:0}
-  .goal{font-size:27px;font-weight:750;line-height:1;color:#ffdd62;white-space:nowrap}
-  .block-details{display:flex;flex-direction:column;gap:3px;min-width:0}
-  .zone,.remaining{font-size:12px;font-weight:700;white-space:nowrap}
-  .zone{color:#63e5de}.remaining{color:#e8f3ff}
-  .rider{padding:7px 8px;display:grid;grid-template-rows:16px 1fr;gap:4px}
-  .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;min-height:0}
-  .metric{min-width:0;padding:4px 7px;border:1px solid #2f4663;border-radius:6px;background:#0c1c34;display:flex;flex-direction:column;justify-content:center}
-  .label{color:#9db4d0;font-size:9px;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
-  .value{font-size:22px;font-weight:700;line-height:1.15;color:#63e5de}
-  .unit{font-size:9px;color:#9db4d0;margin-left:3px}
-  .tools{display:grid;grid-template-rows:1fr 1fr;gap:6px}
-  .tool{border:1px solid #2f4663;border-radius:8px;background:#10243e;color:#e8f3ff;font-size:17px;cursor:pointer;padding:0}
-  .tool:hover{background:#17335a}.tool[aria-pressed="true"]{background:#1d4a7a;border-color:#63e5de}
-  .plan{padding:5px 8px;display:grid;grid-template-rows:14px minmax(0,1fr);gap:3px}
-  .plan-heading{display:flex;align-items:center;gap:8px;min-width:0}
-  .plan-name{min-width:0;flex:1;color:#e8f3ff;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .plan-duration{font-size:10px;color:#9db4d0;white-space:nowrap}
+  *{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;background:${BACKGROUND};color:#e8f3ff;font:14px system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+  main{height:100%;padding:6px;display:flex;gap:6px}
+  .view{flex:1;min-width:0;min-height:0}
   canvas{width:100%;height:100%;display:block}
+  .tools{display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+  .tool{width:38px;height:38px;border:1px solid #2f4663;border-radius:8px;background:#10243e;color:#e8f3ff;font-size:17px;cursor:pointer;padding:0}
+  .tool:hover{background:#17335a}.tool[aria-pressed="true"]{background:#1d4a7a;border-color:#63e5de}
+  @media (max-height:130px){.tools{flex-direction:row}.tool{width:30px;height:30px;font-size:14px}}
 `;
 
 function isOpen() { return !!(pip && !pip.closed && F); }
@@ -60,94 +46,67 @@ function refreshTools() {
   F.zoom.title = zoomOn ? "Workout zoom is on: click to see the whole workout" : "Workout zoom is off: click to magnify the next minutes";
 }
 
+// Arrangements of the three blocks. Sizes are in the units of the page's canvas (see ModeStroll.renderPart):
+// the block keeps its size, the bar and the graph are stretched to fill the window. MIN = smallest size of each block.
+const MIN = { block: [204, 136], bar: [740, 64], strip: [960, 118] };     // the graph is 1200 × 158 on the page; it may shrink a little
+function layouts() {
+  const [bw, bh] = MIN.block, [uw] = MIN.bar, [sw, sh] = MIN.strip;
+  return [
+    { name: "two-rows", minW: Math.max(bw + GAP + uw, sw), minH: bh + GAP + sh },       // block and bar on top, graph below: the shape of the page
+    { name: "row", minW: bw + GAP + uw + GAP + sw, minH: Math.max(bh, sh) },            // everything on one wide line
+  ];
+}
+
+// The arrangement giving the largest scale in a box of width × height, with the size of each block in page units.
+function bestLayout(width, height) {
+  const aw = width - 2 * MARGIN, ah = height - 2 * MARGIN;
+  let best = null;
+  for (const l of layouts()) {
+    const scale = Math.min(aw / l.minW, ah / l.minH);
+    if (!best || scale > best.scale + 1e-9) best = Object.assign({ scale }, l);
+  }
+  const [bw, bh] = MIN.block, [uw, uh] = MIN.bar, [sw, sh] = MIN.strip;
+  const W = aw / best.scale, H = ah / best.scale, at = {}, size = { block: [bw, bh] };
+  if (best.name === "two-rows") {     // the bar takes the width left on the top row; the graph takes all the remaining height
+    size.bar = [W - bw - GAP, uh]; size.strip = [W, H - bh - GAP];
+    at.block = [0, 0]; at.bar = [bw + GAP, (bh - uh) / 2]; at.strip = [0, bh + GAP];
+  } else {                            // the graph takes most of the extra width, the bar the rest; both centered vertically
+    const extra = W - best.minW;
+    size.bar = [uw + extra * 0.3, uh]; size.strip = [sw + extra * 0.7, Math.max(sh, H)];
+    at.block = [0, (H - bh) / 2]; at.bar = [bw + GAP, (H - uh) / 2]; at.strip = [bw + GAP + size.bar[0] + GAP, (H - size.strip[1]) / 2];
+  }
+  return Object.assign(best, { W, H, size, at });
+}
+
 function update(S) {
   if (!isOpen()) return;
-  const Core = ctx.Core, mmss = ctx.mmss, l = S.player, workout = l.workout;
-  const block = workout && l.state !== "finished" ? Core.targetA(workout, l.state === "ready" ? 0 : l.t) : null;
-  const goal = block && !block.free ? (S.target !== null ? S.target : Math.round(block.w)) : null;
-  F.state.textContent = l.state === "running" ? "Riding" : l.state === "pause" ? "Paused" : l.state === "finished" ? "Finished" : l.state === "ready" ? "Ready" : "Free ride";
-  F.goal.textContent = goal === null ? (block && block.free ? "FREE" : "—") : goal + " W";
-  F.zone.textContent = goal === null ? (block && block.free ? "FREE STEP" : "NO ACTIVE BLOCK") : "ZONE " + Core.zoneOf(goal, workout.ftp);
-  F.remaining.textContent = block ? mmss(block.remaining) + " LEFT" : l.state === "finished" ? "COMPLETE" : "";
-  F.power.textContent = Math.round(S.power);
-  F.speed.textContent = S.speedKmh.toFixed(1);
-  F.cadence.textContent = Math.round(S.cadence);
-  F.heart.textContent = Math.round(S.fc);
-  F.planName.textContent = workout ? workout.name : "Choose a workout to see its full plan";
-  F.planDuration.textContent = workout ? mmss(workout.duration) : "";
   // The zoom eases in and out (about 0.8 s), like the main graph.
   const now = performance.now(), dt = lastUpdate ? Math.min(0.5, (now - lastUpdate) / 1000) : 0; lastUpdate = now;
   const target = zoomOn ? 1 : 0;
   zoomAnim = target > zoomAnim ? Math.min(target, zoomAnim + dt / 0.8) : Math.max(target, zoomAnim - dt / 0.8);
-  drawPlan(workout, l);
+  draw(S);
   refreshTools();
 }
 
-function drawPlan(workout, player) {
-  const canvas = F.plan, g = canvas.getContext("2d"), rect = canvas.getBoundingClientRect();
-  const ratio = pip.devicePixelRatio || 1, width = Math.max(1, Math.round(rect.width * ratio)), height = Math.max(1, Math.round(rect.height * ratio));
-  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+function draw(S) {
+  const canvas = F.canvas, box = canvas.getBoundingClientRect(), ratio = pip.devicePixelRatio || 1;
+  const width = Math.max(1, Math.round(box.width)), height = Math.max(1, Math.round(box.height));
+  if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) { canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio); }
+  const g = canvas.getContext("2d");
   g.setTransform(ratio, 0, 0, ratio, 0, 0);
-  g.clearRect(0, 0, rect.width, rect.height);
-  if (!workout) {
-    g.fillStyle = "#9db4d0"; g.font = "12px system-ui"; g.textBaseline = "middle";
-    g.fillText("Select a workout in Micro-Rider to display its full training plan.", 4, rect.height / 2);
-    canvas.dataset.steps = "0";
+  g.fillStyle = BACKGROUND; g.fillRect(0, 0, width, height);
+  const stroll = ctx.stroll();
+  if (!stroll || !stroll.renderPart) {
+    g.fillStyle = "#9db4d0"; g.font = "12px system-ui"; g.textBaseline = "middle"; g.fillText("The Micro-Rider animation is not ready yet.", 8, height / 2);
+    canvas.dataset.layout = "none";
     return;
   }
-  canvas.dataset.steps = String(workout.steps.length);
-  const Core = ctx.Core, mmss = ctx.mmss, colors = Core.ZONE_COLORS;
-  const left = 2, right = Math.max(left + 1, rect.width - 2), top = 5, bottom = Math.max(top + 1, rect.height - 16);
-  const scalePower = Math.max(1, workout.wMax * 1.08), y = (watts) => bottom - Math.max(0, Math.min(1, watts / scalePower)) * (bottom - top);
-  // Same time scale as the main graph; with the zoom off (anim 0) it is linear.
-  const tNow = player.state === "ready" || player.state === "none" ? 0 : player.t;
-  const anim = zoomAnim * zoomAnim * (3 - 2 * zoomAnim);
-  const ts = Core.scaleTime(workout.duration, tNow, { part: ctx.zoomPart(), anim });
-  const X = (u) => left + ts.x(u) * (right - left);
-  g.strokeStyle = "rgba(145,168,196,.16)"; g.lineWidth = 1;
-  for (const fraction of [0.25, 0.5, 0.75]) { g.beginPath(); g.moveTo(left, bottom - (bottom - top) * fraction); g.lineTo(right, bottom - (bottom - top) * fraction); g.stroke(); }
-  if (ts.cabinets) { g.fillStyle = "rgba(120,160,210,.09)"; g.fillRect(X(ts.cabinets[0]), top - 2, X(ts.cabinets[1]) - X(ts.cabinets[0]), bottom - top + 2); }
-  for (const step of workout.steps) {
-    const x0 = X(step.t0), x1 = X(step.t0 + step.dur);
-    if (step.free) {
-      g.fillStyle = "rgba(114,131,158,.18)"; g.fillRect(x0, bottom - 10, Math.max(1, x1 - x0), 10);
-      g.strokeStyle = "#9db4d0"; g.setLineDash([3, 3]); g.strokeRect(x0 + 0.5, bottom - 9.5, Math.max(1, x1 - x0 - 1), 9); g.setLineDash([]);
-      continue;
-    }
-    const zone = Core.zoneOf((step.w0 + step.w1) / 2, workout.ftp);
-    // each step is cut at the bounds of the zoomed area, so that its slope follows the scale
-    const cuts = [step.t0, ...(ts.cabinets ? ts.cabinets.filter((u) => u > step.t0 && u < step.t0 + step.dur) : []), step.t0 + step.dur];
-    g.fillStyle = colors[zone];
-    for (let k = 0; k < cuts.length - 1; k++) {
-      const a = cuts[k], c = cuts[k + 1], xa = X(a), xc = X(c);
-      const wa = step.w0 + (step.w1 - step.w0) * (a - step.t0) / step.dur, wc = step.w0 + (step.w1 - step.w0) * (c - step.t0) / step.dur;
-      g.beginPath(); g.moveTo(xa, bottom); g.lineTo(xa, y(wa)); g.lineTo(xc, y(wc)); g.lineTo(xc, bottom); g.closePath(); g.fill();
-    }
-    // Label inside the block (white, dark outline), only when the block is wide and tall enough to hold it.
-    const hMin = bottom - Math.max(y(step.w0), y(step.w1));
-    if (x1 - x0 >= 18 && hMin >= 14) {
-      g.font = "bold 10px system-ui"; g.textAlign = "center"; g.textBaseline = "middle";
-      const lx = (x0 + x1) / 2, ly = bottom - hMin / 2;
-      g.lineJoin = "round"; g.lineWidth = 3; g.strokeStyle = "rgba(8,19,38,.85)"; g.strokeText("Z" + zone, lx, ly);
-      g.fillStyle = "#fff"; g.fillText("Z" + zone, lx, ly);
-    }
+  const l = bestLayout(width, height);
+  canvas.dataset.layout = l.name;
+  for (const part of ["block", "bar", "strip"]) {
+    const [x, y] = l.at[part], [w, h] = l.size[part];
+    stroll.renderPart(part, g, S, { x: MARGIN + x * l.scale, y: MARGIN + y * l.scale, w: w * l.scale, h: h * l.scale }, { zoom: zoomAnim, size: [w, h] });
   }
-  g.strokeStyle = "#72839e"; g.fillStyle = "#9db4d0"; g.lineWidth = 1; g.font = "9px system-ui"; g.textBaseline = "top";
-  const tickStep = workout.duration <= 360 ? 60 : workout.duration <= 3600 ? 300 : 600;
-  const ticks = [0];
-  for (let t = tickStep; t < workout.duration; t += tickStep) ticks.push(t);
-  ticks.push(workout.duration);
-  let lastLabelX = -1e9;
-  for (const t of ticks) {
-    const x = X(t);
-    g.beginPath(); g.moveTo(x, bottom + 1); g.lineTo(x, bottom + 4); g.stroke();
-    if (x - lastLabelX < 34 && t !== workout.duration && t !== 0) continue;      // zoomed scale: skip labels that would overlap
-    g.textAlign = t === 0 ? "left" : t === workout.duration ? "right" : "center";
-    g.fillText(mmss(t), x, bottom + 5); lastLabelX = x;
-  }
-  g.strokeStyle = "#fff"; g.lineWidth = 2;
-  const cursor = X(tNow);
-  g.beginPath(); g.moveTo(cursor, top); g.lineTo(cursor, bottom); g.stroke();
 }
 
 function build(w) {
@@ -155,30 +114,14 @@ function build(w) {
   doc.title = "Micro-Rider · Training overlay";
   const style = doc.createElement("style"); style.textContent = CSS;
   const el = (tag, cls, text) => { const e = doc.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
-  const main = el("main"), top = el("div", "top");
-  const current = el("section", "current"), currentHeading = el("div", "current-heading");
-  const state = el("span", "state"); currentHeading.append(el("span", "section-title", "A · CURRENT BLOCK"), state);
-  const blockInfo = el("div", "block-info"), goal = el("strong", "goal"), blockDetails = el("div", "block-details");
-  const zone = el("span", "zone"), remaining = el("span", "remaining"); blockDetails.append(zone, remaining);
-  blockInfo.append(goal, blockDetails); current.append(currentHeading, blockInfo);
-  const rider = el("section", "rider"), metrics = el("div", "metrics");
-  const metric = (label, unit) => {
-    const card = el("div", "metric"), line = el("div"), value = el("strong", "value");
-    line.append(value, el("span", "unit", unit)); card.append(el("span", "label", label), line); metrics.append(card); return value;
-  };
-  const power = metric("Power", "W"), speed = metric("Speed", "km/h"), cadence = metric("Cadence", "rpm"), heart = metric("Heart rate", "bpm");
-  rider.append(el("div", "section-title", "B · RIDER DATA"), metrics);
+  const main = el("main"), view = el("div", "view"), canvas = doc.createElement("canvas");
+  canvas.setAttribute("aria-label", "Micro-Rider training data: workout block, live values and workout graph");
+  view.append(canvas);
   const tools = el("div", "tools"), mute = el("button", "tool"), zoom = el("button", "tool", "🔍");
   mute.type = zoom.type = "button"; mute.id = "pipMute"; zoom.id = "pipZoom";
   tools.append(mute, zoom);
-  top.append(current, rider, tools);
-  const plan = el("section", "plan"), planHeading = el("div", "plan-heading");
-  const planName = el("span", "plan-name"), planDuration = el("span", "plan-duration");
-  planHeading.append(el("span", "section-title", "C · FULL WORKOUT"), planName, planDuration);
-  const planCanvas = doc.createElement("canvas"); planCanvas.setAttribute("aria-label", "Full workout plan with power blocks colored by training zone");
-  plan.append(planHeading, planCanvas);
-  main.append(top, plan); doc.head.append(style); doc.body.replaceChildren(main);
-  return { state, goal, zone, remaining, power, speed, cadence, heart, planName, planDuration, plan: planCanvas, mute, zoom };
+  main.append(view, tools); doc.head.append(style); doc.body.replaceChildren(main);
+  return { canvas, mute, zoom };
 }
 
 function release(w) {
@@ -204,7 +147,7 @@ function init(services) {
     if (isOpen()) { const w = pip; w.close(); release(w); return; }
     b.disabled = true;
     try {
-      const w = await api.requestWindow({ width: 900, height: 230 });
+      const w = await api.requestWindow({ width: 900, height: 260 });
       F = build(w); pip = w; lastUpdate = 0; zoomAnim = zoomOn ? 1 : 0;
       F.mute.addEventListener("click", () => { ctx.sounds.setMute(!ctx.sounds.mute(), true); refreshTools(); ctx.refreshMute(); });
       F.zoom.addEventListener("click", () => { zoomOn = !zoomOn; ctx.memo.write("video-zoom", zoomOn ? "1" : "0"); update(ctx.values()); });
@@ -214,7 +157,7 @@ function init(services) {
       ctx.refreshMute();
       b.setAttribute("aria-pressed", "true"); b.textContent = "📺 Video mode open";
       update(ctx.values());
-      ctx.info("Training strip is floating above other windows; sounds are off while it is open. Open your video in another tab or window.");
+      ctx.info("Training window is floating above other windows; sounds are off while it is open. Resize it to change the arrangement.");
       ctx.log("Video mode opened.");
     } catch (e) {
       ctx.info("⚠ Could not open video mode: " + e.message);

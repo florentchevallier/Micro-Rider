@@ -72,7 +72,7 @@ function zoneOf(w, ftp) {
 // Gear 10 (default) gives 0 %. Above it, 0.8 % per step (gear 24: +11.2 %);
 // below it, 0.5 % per step (gear 1: −4.5 %). Both steps are tuned here, by feel.
 const GEARS = { min: 1, max: 24, default: 10, stepUp: 0.8, stepDown: 0.5 };
-function slopeDuGear(g) {
+function slopeOfGear(g) {
   const r = Math.min(GEARS.max, Math.max(GEARS.min, Math.round(g)));
   const d = r - GEARS.default;
   return Math.round((d >= 0 ? d * GEARS.stepUp : d * GEARS.stepDown) * 100) / 100;
@@ -150,25 +150,25 @@ function createPlayer() {
 // Non-linear time scale of the workout graph: the last minute and the next 10 minutes are magnified,
 // the rest (far start, far end) is compressed. Continuous: the cursor slides without jumps. Short workouts: linear.
 // Returns { x(t) -> 0..1, bounds: [tA, tB] } (tA = start of the past minute, tB = end of the next 10 minutes).
-const SCALE = { past: 60, future: 600, minLinear: 780, pFar: 0.10, pPast: 0.22, pFuture: 0.48, pEnd: 0.20 };
+const SCALE = { past: 60, future: 600, minLinear: 780, pFar: 0.10, pZoom: 0.70, pEnd: 0.20 };   // pZoom: width share of the zoomed area (past minute + next 10 minutes), ONE scale for both
 // opts (optional): { part, anim }
 //   part: share of the width taken by the zoomed area (last minute + next 10 minutes), 0 to 0.9; without `part`, original weights (70 %)
 //   anim: 0 = linear scale (workout seen "normally"), 1 = zoomed scale; in between, a progressive blend (zoom at start)
 function scaleTime(duration, t, opts) {
-  const E = SCALE, lin = { x: (u) => Math.max(0, Math.min(1, u / duration)), cabinets: null };
+  const E = SCALE, lin = { x: (u) => Math.max(0, Math.min(1, u / duration)), bounds: null };
   const anim = opts && opts.anim !== undefined ? Math.max(0, Math.min(1, opts.anim)) : 1;
   if (!(duration > E.minLinear) || anim <= 0 || (opts && opts.part !== undefined && !(opts.part > 0))) return lin;
-  let pFar = E.pFar, pPast = E.pPast, pFuture = E.pFuture, pEnd = E.pEnd;
+  let pFar = E.pFar, pZoom = E.pZoom, pEnd = E.pEnd;
   if (opts && opts.part !== undefined) {
-    const part = Math.max(0, Math.min(0.9, opts.part)), remaining = 1 - part, zone = E.pPast + E.pFuture;
-    pPast = part * E.pPast / zone; pFuture = part * E.pFuture / zone; pFar = remaining / 3; pEnd = remaining * 2 / 3;   // the rest: 1/3 before, 2/3 after
+    const part = Math.max(0, Math.min(0.9, opts.part)), remaining = 1 - part;
+    pZoom = part; pFar = remaining / 3; pEnd = remaining * 2 / 3;   // the rest: 1/3 before, 2/3 after
   }
   t = Math.max(0, Math.min(duration, t));
   const tA = Math.max(0, t - E.past), tB = Math.min(duration, t + E.future);
   const seg = [
     { a: 0, b: tA, w: pFar * Math.min(1, tA / 180) },
-    { a: tA, b: t, w: pPast * (t - tA) / E.past },
-    { a: t, b: tB, w: pFuture * (tB - t) / E.future },
+    { a: tA, b: t, w: pZoom * (t - tA) / (E.past + E.future) },       // same width per second before and after the cursor:
+    { a: t, b: tB, w: pZoom * (tB - t) / (E.past + E.future) },      // a block being ridden is never stretched on one side and squeezed on the other
     { a: tB, b: duration, w: pEnd * Math.min(1, (duration - tB) / 180) }
   ].filter((q) => q.b > q.a && q.w > 0);
   const sum = seg.reduce((n, q) => n + q.w, 0); let cum = 0;
@@ -178,8 +178,8 @@ function scaleTime(duration, t, opts) {
     u = Math.max(0, Math.min(duration, u));
     for (const q of seg) if (u <= q.b) return q.x0 + (q.x1 - q.x0) * (u - q.a) / (q.b - q.a);
     return 1;
-  }, cabinets: anim < 0.02 ? null : [tA, tB] };
+  }, bounds: anim < 0.02 ? null : [tA, tB] };
 }
-scope.Core = { scaleTime, BRAKE, BOOST, triggerBoost, stateBoost, speedVirtual, STOP, GEARS, slopeDuGear, PHYS, stepPhysics, SMOOTHING_S, createState, advance, ZONES_MAX, ZONE_COLORS, zoneOf, buildWorkout, targetA, createPlayer };
+scope.Core = { scaleTime, BRAKE, BOOST, triggerBoost, stateBoost, speedVirtual, STOP, GEARS, slopeOfGear, PHYS, stepPhysics, SMOOTHING_S, createState, advance, ZONES_MAX, ZONE_COLORS, zoneOf, buildWorkout, targetA, createPlayer };
 if (typeof module !== "undefined") module.exports = scope.Core;
 })(typeof window === "undefined" ? globalThis : window);

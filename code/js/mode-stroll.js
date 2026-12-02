@@ -43,7 +43,10 @@ const mmss = (s) => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) 
 function createStroll(canvas, opts) {
   const random = (opts && opts.random) || Math.random;
   const onBirds = (opts && opts.onBirds) || (() => {}), onCar = (opts && opts.onCar) || (() => {}), onCarPause = (opts && opts.onCarPause) || (() => {});
-  const g = canvas.getContext("2d");
+  let g = canvas.getContext("2d");              // "let": renderPart() draws the info blocks on another canvas (video window) with the same code
+  let SW = 1200, DY = 0, BK = 1;                // width / extra height of the graph and horizontal stretch of the bar: 1200, 0, 1 on the page; larger in the video window
+  let zoomOverride = null;                      // zoom value (0..1) imposed by renderPart(); null = the one of this screen
+  const zoomNow = () => (zoomOverride !== null ? zoomOverride : st.zoom);
   canvas.width = 1200; canvas.height = 1022;
   const images = {};
   const st = { travel: 0, phase: 0, time: 0, flock: -1, pxPerS: 0, zoom: 0 };   // zoom: 0 = workout seen normally, 1 = full zoom (progressive at start)
@@ -139,7 +142,7 @@ function createStroll(canvas, opts) {
 
   // Free ride: rolling window of the last 10 minutes (power, speed, cadence, HR). Fixed markers (−10, −5, now).
   function stripFree(S, withoutWorkout) {
-    const x0 = 66, width = 1032, hTop = 893, hDown = 977, hH = hDown - hTop, xr = x0 + width, WINDOW = 600;
+    const x0 = 66, width = SW - 168, hTop = 893, hDown = 977 + DY, hH = hDown - hTop, xr = x0 + width, WINDOW = 600;
     const CPUI = "#ffdd62", CVIT = "#ffffff", CCAD = "#6fe8df", CFC = "#ff8f8f", CAD0 = 30, CAD1 = 120, FC0 = 50, VMAX = 60;
     const H = S.historyFree || [], now = Date.now(), begin = now - WINDOW * 1000;
     const X = (ts) => x0 + (ts - begin) / (WINDOW * 1000) * width;
@@ -165,25 +168,25 @@ function createStroll(canvas, opts) {
     for (const v of [30, 60, 90, 120]) text(String(v), xr + 6, hDown - (v - CAD0) / (CAD1 - CAD0) * hH + 4, 10, CCAD);
     for (const v of [0, 0.5, 1]) text(String(Math.round(FC0 + v * (S.fcMax - FC0))), xr + 40, hDown - v * hH + 4, 10, CFC);
     text("km/h", xr + 66, 883, 9, CVIT); text("RPM", xr + 6, 883, 9, CCAD); text("HR", xr + 40, 883, 9, CFC);
-    for (const [u, t] of [[0, "−10 min"], [0.5, "−5 min"], [1, "now"]]) text(t, Math.min(x0 + u * width, x0 + width - 30) - (u === 1 ? 0 : 18), 997, 11, u === 1 ? "#fff" : "#91a8c4");
-    rect(xr - 1, 880, 3, 97, "#fff");
+    for (const [u, t] of [[0, "−10 min"], [0.5, "−5 min"], [1, "now"]]) text(t, Math.min(x0 + u * width, x0 + width - 30) - (u === 1 ? 0 : 18), 997 + DY, 11, u === 1 ? "#fff" : "#91a8c4");
+    rect(xr - 1, 880, 3, 97 + DY, "#fff");
     text("FREE RIDE", x0 + 8, 884, 11, "#cfe2f7");
     if (withoutWorkout) text("No workout loaded · pick a workout or load a .zwo / .json file", x0 + 100, 884, 11, "#91a8c4");
-    text("yellow: power · white: speed · cyan: cadence · pink: HR  (last 10 min)", x0, 1016, 10, "#91a8c4");
+    text("yellow: power · white: speed · cyan: cadence · pink: HR  (last 10 min)", x0, 1016 + DY, 10, "#91a8c4");
   }
   // Bottom strip: the workout (height = power, width = duration, color = zone).
   function strip(S) {
     const L = S.player, se = L.workout;
-    rect(0, 864, 1200, 158, "#0c1c34"); rect(0, 864, 1200, 2, "#426581");
-    if (!se || L.state === "none" || L.state === "ready") { stripFree(S, !se); return; }
-    const x0 = 66, width = 1032, bottom = 977, scale = 92 / Math.max(300, se.wMax * 1.05);
+    rect(0, 864, SW, 158 + DY, "#0c1c34"); rect(0, 864, SW, 2, "#426581");
+    if (!se || L.state === "none") { stripFree(S, !se); return; }   // a loaded workout always shows its plan, even before Start / after Stop
+    const x0 = 66, width = SW - 168, bottom = 977 + DY, scale = (92 + DY) / Math.max(300, se.wMax * 1.05);
     // Non-linear time scale: the last minute and the next 10 minutes enlarged (see Core.timeScale).
-    const tNow = L.state === "ready" || L.state === "none" ? 0 : L.t, ts = Core.scaleTime(se.duration, tNow, { part: S.zoomPart, anim: st.zoom * st.zoom * (3 - 2 * st.zoom) });   // smoothed (smoothstep)
+    const tNow = L.state === "ready" || L.state === "none" ? 0 : L.t, ts = Core.scaleTime(se.duration, tNow, { part: S.zoomPart, anim: zoomNow() * zoomNow() * (3 - 2 * zoomNow()) });   // smoothed (smoothstep)
     const X = (u) => x0 + ts.x(u) * width;
-    if (ts.cabinets) { g.fillStyle = "rgba(120,160,210,.09)"; g.fillRect(X(ts.cabinets[0]), 866, X(ts.cabinets[1]) - X(ts.cabinets[0]), 111); }
+    if (ts.bounds) { g.fillStyle = "rgba(120,160,210,.09)"; g.fillRect(X(ts.bounds[0]), 866, X(ts.bounds[1]) - X(ts.bounds[0]), 111 + DY); }
     for (const e of se.steps) {
       // each step is cut at the bounds of the scale: at most three slopes of different width
-      const cuts = [e.t0, ...(ts.cabinets ? ts.cabinets.filter((u) => u > e.t0 && u < e.t0 + e.dur) : []), e.t0 + e.dur];
+      const cuts = [e.t0, ...(ts.bounds ? ts.bounds.filter((u) => u > e.t0 && u < e.t0 + e.dur) : []), e.t0 + e.dur];
       for (let k = 0; k < cuts.length - 1; k++) {
         const a = cuts[k], c = cuts[k + 1], x = X(a), w = Math.max(1, X(c) - x - (k === cuts.length - 2 ? 2 : -0.6));
         if (e.free) { g.strokeStyle = "#72839e"; g.setLineDash([4, 3]); g.strokeRect(x + .5, bottom - 20, w, 20); g.setLineDash([]); continue; }
@@ -196,7 +199,7 @@ function createStroll(canvas, opts) {
     // Power actually produced (white line) over the target.
     if (S.history.length > 1) {
       g.save(); g.strokeStyle = "rgba(255,255,255,.9)"; g.lineWidth = 2; g.lineJoin = "round"; g.beginPath();
-      S.history.forEach((p, i) => { const x = X(p.t), y = bottom - Math.min(p.w * scale, 98); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
+      S.history.forEach((p, i) => { const x = X(p.t), y = bottom - Math.min(p.w * scale, 98 + DY); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
       g.stroke(); g.restore();
     }
     // Cadence (cyan, 30–120 rpm) and heart rate (pink, 0–max HR): two full-height curves, scales on the right.
@@ -218,20 +221,20 @@ function createStroll(canvas, opts) {
     // Power scale (watts), left of the graph.
     const wH = hH / scale;
     for (const v of [0, 100, 200, 300, 400, 500, 600]) { if (v > wH) break; const y = hDown - v * scale; rect(x0 - 4, y, 4, 1, "#72839e"); text(String(v), x0 - 30, y + 4, 10, "#91a8c4"); }
-    if (ts.cabinets) {   // frame around the magnified area: appears with the zoom
-      const a = Math.min(1, st.zoom * st.zoom * (3 - 2 * st.zoom) * 1.5), fx = X(ts.cabinets[0]), fw = X(ts.cabinets[1]) - fx;
-      g.save(); g.strokeStyle = "rgba(160,205,255," + (0.95 * a) + ")"; g.lineWidth = 2; g.beginPath(); g.roundRect(fx + 1, 868, Math.max(4, fw - 2), 109, 6); g.stroke();
+    if (ts.bounds) {   // frame around the magnified area: appears with the zoom
+      const a = Math.min(1, zoomNow() * zoomNow() * (3 - 2 * zoomNow()) * 1.5), fx = X(ts.bounds[0]), fw = X(ts.bounds[1]) - fx;
+      g.save(); g.strokeStyle = "rgba(160,205,255," + (0.95 * a) + ")"; g.lineWidth = 2; g.beginPath(); g.roundRect(fx + 1, 868, Math.max(4, fw - 2), 109 + DY, 6); g.stroke();
       g.restore(); text("ZOOM", fx + 8, 878, 9, "rgba(160,205,255," + a + ")");
     }
     const px = X(tNow);
-    rect(px - 1, 880, 3, 102, "#fff"); g.fillStyle = "#fff"; g.beginPath(); g.moveTo(px - 5, 876); g.lineTo(px + 5, 876); g.lineTo(px, 883); g.fill();
+    rect(px - 1, 880, 3, 102 + DY, "#fff"); g.fillStyle = "#fff"; g.beginPath(); g.moveTo(px - 5, 876); g.lineTo(px + 5, 876); g.lineTo(px, 883); g.fill();
     // Time markers: now (the only one that moves), start, end, then round fixed values (every 5 min, 10 min beyond an hour), whatever the zoom.
     const reps = [tNow, se.duration, 0], stepRep = se.duration <= 360 ? 60 : se.duration <= 3600 ? 300 : 600;
     for (let u = stepRep; u < se.duration; u += stepRep) reps.push(u);
     const poses = [];
-    for (const u of reps) { const x = Math.min(X(u), x0 + width - 24); if (u < 0 || u > se.duration || poses.some((q) => Math.abs(q - x) < 46)) continue; poses.push(x); text(mmss(u), x - 8, 997, 11, u === tNow ? "#fff" : "#91a8c4"); }
-    text("white: power · cyan: cadence · pink: HR", x0, 1016, 10, "#91a8c4");
-    for (let z = 1; z <= 6; z++) { rect(x0 + 520 + (z - 1) * 52, 1008, 8, 8, COLORS_ZONES[z]); text("Z" + z, x0 + 531 + (z - 1) * 52, 1016, 10, "#91a8c4"); }
+    for (const u of reps) { const x = Math.min(X(u), x0 + width - 24); if (u < 0 || u > se.duration || poses.some((q) => Math.abs(q - x) < 46)) continue; poses.push(x); text(mmss(u), x - 8, 997 + DY, 11, u === tNow ? "#fff" : "#91a8c4"); }
+    text("white: power · cyan: cadence · pink: HR", x0, 1016 + DY, 10, "#91a8c4");
+    for (let z = 1; z <= 6; z++) { rect(x0 + 520 + (z - 1) * 52, 1008 + DY, 8, 8, COLORS_ZONES[z]); text("Z" + z, x0 + 531 + (z - 1) * 52, 1016 + DY, 10, "#91a8c4"); }
   }
   // "Workout" block overlaid at the top left of the scene: target, zone, remaining time (28 px).
   function block(S) {
@@ -248,13 +251,36 @@ function createStroll(canvas, opts) {
     g.restore();
   }
   function up(S) {
-    rect(0, 0, 1200, 64, "#0b1930");
+    const bx = (x) => 270 + (x - 270) * BK;   // the video window stretches the bar: the values spread out
+    rect(0, 0, Math.max(1200, 270 + 740 * BK), 64, "#0b1930");
     text("MICRO RIDER", 84, 39, 20, "#4ee7e8");   // the 🕹️ button occupies the left corner
-    text(Math.round(S.power) + " W", 290, 39, 22, "#ffdd62");
-    text(Math.round(S.cadence) + " RPM", 440, 39, 22, "#6fe8df");
-    text(S.speedKmh.toFixed(1) + " KM/H", 610, 39, 22);
-    text("♥ " + (S.fc > 0 ? Math.round(S.fc) : "--"), 790, 39, 22, "#ff8f8f");
-    text(S.gearActive ? "R " + S.gear + "/24" : "ERG " + (100 + S.adjustErg) + "%", 890, 39, 20, S.gearActive ? "#f3c6ff" : "#ffb86b");
+    text(Math.round(S.power) + " W", bx(290), 39, 22, "#ffdd62");
+    text(Math.round(S.cadence) + " RPM", bx(440), 39, 22, "#6fe8df");
+    text(S.speedKmh.toFixed(1) + " KM/H", bx(610), 39, 22);
+    text("♥ " + (S.fc > 0 ? Math.round(S.fc) : "--"), bx(790), 39, 22, "#ff8f8f");
+    text(S.gearActive ? "R " + S.gear + "/24" : "ERG " + (100 + S.adjustErg) + "%", bx(890), 39, 20, S.gearActive ? "#f3c6ff" : "#ffb86b");
+  }
+
+  // The three information blocks of the page, each with the rectangle of the 1200 × 1022 canvas it occupies.
+  const PARTS = {
+    block: { src: [10, 72, 204, 136], draw: block },    // "WORKOUT" overlay: target, zone, remaining time
+    bar: { src: [270, 0, 740, 64], draw: up },          // power, cadence, speed, heart rate, gear
+    strip: { src: [0, 864, 1200, 158], draw: strip },   // workout / free ride graph
+  };
+  const PART_SIZES = Object.fromEntries(Object.entries(PARTS).map(([k, p]) => [k, [p.src[2], p.src[3]]]));
+  // Draws one block on another canvas context (video window), scaled into dest = {x, y, w, h}; opts.zoom (0..1) replaces the zoom of the page.
+  // opts.size = [width, height] in the units of the page's canvas: the graph widens and grows taller, the bar spreads its values (the block keeps its size).
+  function renderPart(part, target, S, dest, opts) {
+    const P = PARTS[part], main = g, [sx, sy] = P.src, [sw, sh] = (opts && opts.size) || [P.src[2], P.src[3]];
+    if (part === "strip") { SW = sw; DY = sh - 158; } else if (part === "bar") BK = Math.max(1, sw / 740);
+    g = target; zoomOverride = opts && typeof opts.zoom === "number" ? opts.zoom : null;
+    g.save();
+    try {
+      g.beginPath(); g.rect(dest.x, dest.y, dest.w, dest.h); g.clip();
+      g.translate(dest.x, dest.y); g.scale(dest.w / sw, dest.h / sh); g.translate(-sx, -sy);
+      g.textAlign = "start"; g.textBaseline = "alphabetic"; g.setLineDash([]); g.globalAlpha = 1;
+      P.draw(S);
+    } finally { g.restore(); g = main; zoomOverride = null; SW = 1200; DY = 0; BK = 1; }
   }
 
   function launchCar() {
@@ -272,7 +298,7 @@ function createStroll(canvas, opts) {
       const ims = await Promise.all(FILES.map((k) => loadImage(FOLDER + (NAMES[k] || k + ".png"))));
       FILES.forEach((k, i) => { images[k] = ims[i]; });
     },
-    launchCar,
+    launchCar, renderPart, partSizes: PART_SIZES,
     stateZoom: () => st.zoom,
     stateCar: () => ({ active: car.active, x: car.x, next: car.next, time: st.time, passes: car.passes, freq: car.freq }),
     // dt in seconds; S = current values (see app.js)

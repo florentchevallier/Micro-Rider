@@ -46,12 +46,12 @@ L.advance(100); t('player: end → finished, t capped, free setpoint', L.state =
 L.start(); t('player: restart possible after the end', L.state === 'running' && L.t === 0);
 L.stop(); t('player: stop → ready, t=0', L.state === 'ready' && L.t === 0);
 t('ERG setpoint rounded to the integer', (() => { const l = N.createPlayer(); l.load(N.buildWorkout({steps:[{s:100,w0:100,w1:200}]})); l.start(); l.advance(33.3); return Number.isInteger(l.setpoint().w); })());
-t('gears: 10 = zero grade', N.slopeDuGear(10) === 0);
-t('gears: 1 → −4.5 %, 24 → +11.2 %', N.slopeDuGear(1) === -4.5 && N.slopeDuGear(24) === 11.2, [N.slopeDuGear(1), N.slopeDuGear(24)]);
-t('gears: out-of-range brought back into 1..24', N.slopeDuGear(0) === -4.5 && N.slopeDuGear(99) === 11.2);
-t('gears: strictly increasing', (() => { for (let g = 1; g < 24; g++) if (!(N.slopeDuGear(g + 1) > N.slopeDuGear(g))) return false; return true; })());
-t('gears: at 200 W the speed drops as the gear goes up', (() => { const v = (g) => { const e = N.createState(); N.advance(e, 200, N.slopeDuGear(g), 600); return e.v; }; return v(1) > v(10) && v(10) > v(17) && v(17) > v(24) && v(24) > 1; })());
-t('gears: the free setpoint carries the gear grade', N.createPlayer().setpoint(N.slopeDuGear(14)).slope === 3.2);
+t('gears: 10 = zero grade', N.slopeOfGear(10) === 0);
+t('gears: 1 → −4.5 %, 24 → +11.2 %', N.slopeOfGear(1) === -4.5 && N.slopeOfGear(24) === 11.2, [N.slopeOfGear(1), N.slopeOfGear(24)]);
+t('gears: out-of-range brought back into 1..24', N.slopeOfGear(0) === -4.5 && N.slopeOfGear(99) === 11.2);
+t('gears: strictly increasing', (() => { for (let g = 1; g < 24; g++) if (!(N.slopeOfGear(g + 1) > N.slopeOfGear(g))) return false; return true; })());
+t('gears: at 200 W the speed drops as the gear goes up', (() => { const v = (g) => { const e = N.createState(); N.advance(e, 200, N.slopeOfGear(g), 600); return e.v; }; return v(1) > v(10) && v(10) > v(17) && v(17) > v(24) && v(24) > 1; })());
+t('gears: the free setpoint carries the gear grade', N.createPlayer().setpoint(N.slopeOfGear(14)).slope === 3.2);
 t('stop: without pedaling on the flat, from 30 km/h to a stop in under 6 s', (() => { const e = N.createState(); e.v = 8.3; e.pSmooth = 0; N.advance(e, 0, 0, 6, false); return e.v === 0; })());
 t('stop: at −1 % (gear 8) too, and uphill', [-1, 0, 3].every((p) => { const e = N.createState(); e.v = 8; e.pSmooth = 0; N.advance(e, 0, p, 8, false); return e.v === 0; }));
 t('freewheel: at −3 % we keep rolling without pedaling', (() => { const e = N.createState(); e.v = 8; e.pSmooth = 0; N.advance(e, 0, -3, 8, false); return e.v > 6; })());
@@ -76,8 +76,10 @@ t('boost: the bonus distance is separate from the real distance', (() => { const
     const D = 3600, T = 1500, z = (o) => N.scaleTime(D, T, o), ab = (f) => f.x(T + 600) - f.x(T - 60);
     t('zoom: without option = original scale', Math.abs(z().x(900) - N.scaleTime(D, T).x(900)) < 1e-12 && Math.abs(ab(z()) - 0.70) < 0.005);
     for (const part of [0.33, 0.5, 0.7]) t('zoom : part ' + part + ' = width of the zoomed area', Math.abs(ab(z({ part })) - part) < 0.005, ab(z({ part })));
-    t('zoom: share 0 = linear', Math.abs(z({ part: 0 }).x(900) - 0.25) < 1e-12 && z({ part: 0 }).cabinets === null);
-    t('zoom: anim 0 = exactly linear, no bounds', Math.abs(z({ part: 0.5, anim: 0 }).x(2000) - 2000 / D) < 1e-12 && z({ part: 0.5, anim: 0 }).cabinets === null);
+    for (const part of [0.33, 0.5, 0.7]) { const f = z({ part }), past = (f.x(T) - f.x(T - 60)) / 60, future = (f.x(T + 600) - f.x(T)) / 600; t('zoom: part ' + part + ' = one scale for the past minute and the next 10 minutes', Math.abs(past / future - 1) < 1e-9, [past, future]); }
+    { const f = z({ part: 0.5 }), cut = (u0, u1) => f.x(u1) - f.x(u0); t('zoom: a 30 s block astride the cursor keeps its proportions (3 s in = 10 % of its width)', Math.abs(cut(T - 3, T) / cut(T - 3, T + 27) - 0.1) < 1e-9); }
+    t('zoom: share 0 = linear', Math.abs(z({ part: 0 }).x(900) - 0.25) < 1e-12 && z({ part: 0 }).bounds === null);
+    t('zoom: anim 0 = exactly linear, no bounds', Math.abs(z({ part: 0.5, anim: 0 }).x(2000) - 2000 / D) < 1e-12 && z({ part: 0.5, anim: 0 }).bounds === null);
     t('zoom : anim 1 = zoom complet', Math.abs(ab(z({ part: 0.5, anim: 1 })) - 0.5) < 0.005);
     const m = ab(z({ part: 0.5, anim: 0.5 })), l = (660) / D; t('zoom: anim 0.5 = between linear and zoom', m > l && m < 0.5 && Math.abs(m - (l + 0.5) / 2) < 0.01, [l, m]);
     let mono2 = true; for (const part of [0.2, 0.33, 0.5, 0.8]) for (const anim of [0.1, 0.5, 1]) { const f = z({ part, anim }); let p = -1; for (let u = 0; u <= D; u += 9) { const x = f.x(u); if (x < p - 1e-12 || x < 0 || x > 1 + 1e-9) mono2 = false; p = x; } if (Math.abs(f.x(D) - 1) > 1e-9 || f.x(0) !== 0) mono2 = false; }

@@ -28,7 +28,7 @@ function towardFit(s, devices, title) {
   const st = s.stats(), p = s.points, out = [];
   const u = (v, n) => { const a = []; for (let i = 0; i < n; i++) a.push((v >>> (8 * i)) & 0xff); return a; };
   const fts = (ms) => Math.round(ms / 1000) - EPOCH_FIT;
-  const cabinets = (v, max) => Math.max(0, Math.min(max, Math.round(v)));
+  const clamp = (v, max) => Math.max(0, Math.min(max, Math.round(v)));
   // Message definition: fields [number, size, type]. Data: values in the same order; null = "invalid".
   const def = (loc, glob, fields) => {
     out.push(0x40 | loc, 0, 0, ...u(glob, 2), fields.length);
@@ -66,25 +66,25 @@ function towardFit(s, devices, title) {
   let prev = null;
   for (const q of p) {
     if (prev && q[0] - prev[0] > 3000) { data(2, cEv, [fts(prev[0]), 0, 4]); data(2, cEv, [fts(q[0]), 0, 0]); }   // pause: stop then start
-    data(3, cRec, [fts(q[0]), q[3] > 0 ? cabinets(q[3], 254) : null, cabinets(q[2], 254), cabinets(q[4] * 100, 0xfffffffe), cabinets(q[5] * 1000, 0xfffe), cabinets(q[1], 0xfffe)]);
+    data(3, cRec, [fts(q[0]), q[3] > 0 ? clamp(q[3], 254) : null, clamp(q[2], 254), clamp(q[4] * 100, 0xfffffffe), clamp(q[5] * 1000, 0xfffe), clamp(q[1], 0xfffe)]);
     prev = q;
   }
   data(2, cEv, [t1, 0, 4]);
   // totals
   const durationS = st.seconds, elapsed = Math.max(durationS, t1 - t0);
   const vAvg = st.distance / Math.max(1, durationS);
-  const calories = cabinets(st.kj, 0xfffe);
+  const calories = clamp(st.kj, 0xfffe);
   const cLap = [F(253, T.u32), F(0, T.enum), F(1, T.enum), F(2, T.u32), F(7, T.u32), F(8, T.u32), F(9, T.u32), F(11, T.u16), F(13, T.u16), F(14, T.u16),
     F(15, T.u8), F(16, T.u8), F(17, T.u8), F(19, T.u16), F(20, T.u16), F(24, T.enum), F(25, T.enum), F(39, T.enum)];
   const comm = (extra) => [fts(p[p.length - 1][0]), ...extra];
-  const tot = [t0, elapsed * 1000, durationS * 1000, cabinets(st.distance * 100, 0xfffffffe), calories, cabinets(vAvg * 1000, 0xfffe), cabinets(st.vMax * 1000, 0xfffe),
-    st.fcAvg > 0 ? cabinets(st.fcAvg, 254) : null, st.fcAvg > 0 ? cabinets(st.fcMax, 254) : null, st.rpmAvg > 0 ? cabinets(st.rpmAvg, 254) : null, cabinets(st.wAvg, 0xfffe), cabinets(st.wMax, 0xfffe)];
+  const tot = [t0, elapsed * 1000, durationS * 1000, clamp(st.distance * 100, 0xfffffffe), calories, clamp(vAvg * 1000, 0xfffe), clamp(st.vMax * 1000, 0xfffe),
+    st.fcAvg > 0 ? clamp(st.fcAvg, 254) : null, st.fcAvg > 0 ? clamp(st.fcMax, 254) : null, st.rpmAvg > 0 ? clamp(st.rpmAvg, 254) : null, clamp(st.wAvg, 0xfffe), clamp(st.wMax, 0xfffe)];
   def(4, 19, cLap); data(4, cLap, comm([9, 1, ...tot, 7, SPORT_BIKE, SUB_SPORT_VIRTUAL]));
   // session
   const cSes0 = [F(253, T.u32), F(0, T.enum), F(1, T.enum), F(2, T.u32), F(7, T.u32), F(8, T.u32), F(9, T.u32), F(11, T.u16), F(14, T.u16), F(15, T.u16),
     F(16, T.u8), F(17, T.u8), F(18, T.u8), F(20, T.u16), F(21, T.u16), F(5, T.enum), F(6, T.enum), F(48, T.u32), F(25, T.u16), F(26, T.u16), F(254, T.u16), F(28, T.enum)];
   const cSes = title ? cSes0.concat([F(110, T.str, 40)]) : cSes0;
-  def(5, 18, cSes); data(5, cSes, comm([8, 1, ...tot, SPORT_BIKE, SUB_SPORT_VIRTUAL, cabinets(st.kj * 1000, 0xfffffffe), 0, 1, 0, 0].concat(title ? [title] : [])));
+  def(5, 18, cSes); data(5, cSes, comm([8, 1, ...tot, SPORT_BIKE, SUB_SPORT_VIRTUAL, clamp(st.kj * 1000, 0xfffffffe), 0, 1, 0, 0].concat(title ? [title] : [])));
   // activity
   const cAct = [F(253, T.u32), F(0, T.u32), F(1, T.u16), F(2, T.enum), F(3, T.enum), F(4, T.enum), F(5, T.u32)];
   def(6, 34, cAct); data(6, cAct, comm([durationS * 1000, 1, 0, 26, 1, t1 - new Date(p[p.length - 1][0]).getTimezoneOffset() * 60]));
