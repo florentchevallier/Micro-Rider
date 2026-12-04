@@ -237,7 +237,7 @@ function updateButtonsBle() {
   for (const [id, S, name, free, title] of [
     ["bTrainer", BLE.TR, "Trainer", "Connect trainer", "Zwift Hub or another FTMS trainer"],
     ["bFc", BLE.FC, "Cardio", "Connect heart rate", "Bluetooth heart-rate sensor (HW9, watch in broadcast mode…)"],
-    ["bCad", BLE.CAD, "Cadence", "Connect cadence", "Standalone Bluetooth cadence sensor (Garmin, Wahoo…): takes priority over the trainer cadence"]
+    ["bCad", BLE.CAD, "Power/cadence", "Connect power/cadence", "Bluetooth power meter (pedals, crank…) or cadence sensor (Garmin, Wahoo…): takes priority over the trainer for the values it provides"]
   ]) {
     const b = $(id);
     b.className = "conn" + (S.connect ? " ok" : S.connection ? " att" : "");
@@ -247,8 +247,9 @@ function updateButtonsBle() {
   updateSources();
 }
 function updateSources() {
-  const tr = BLE.TR.connect, fc = BLE.FC.connect, cad = BLE.CAD.connect;
-  $("sP").disabled = tr; $("sC").disabled = tr || cad; $("sF").disabled = fc; $("follow").disabled = tr;
+  const tr = BLE.TR.connect, fc = BLE.FC.connect, ext = BLE.CAD.connect;
+  const pw = ext && BLE.CAD.hasPower, cad = ext && BLE.CAD.hasCadence;      // what the external sensor provides
+  $("sP").disabled = tr || pw; $("sC").disabled = tr || cad; $("sF").disabled = fc; $("follow").disabled = tr || pw;
   if (tr) $("sim").open = false;
 }
 // ---- memory of Bluetooth devices ----
@@ -256,7 +257,8 @@ function updateSources() {
 // still knows the device (navigator.bluetooth.getDevices), we reconnect to it without reopening the picker;
 // otherwise, or if that reconnection fails, the next click opens the picker. At startup, the same reconnection is attempted
 // (can be disabled in the options). The ids are Chrome's for this page: nothing leaves the computer.
-const ROLES = { trainer: "Trainer", fc: "Cardio", click: "Click", cad: "Cadence" };
+const ROLES = { trainer: "Trainer", fc: "Cardio", click: "Click", cad: "Cadence" };       // the suffix of the ids of the "Bluetooth memory" lines (mCadence, oCadence…)
+const ROLE_NAMES = Object.assign({}, ROLES, { cad: "Power/cadence sensor" });          // the names shown in messages
 const memory = {
   read(role) { try { const v = JSON.parse(memo.read("bt." + role, "")); return v && v.id ? v : null; } catch (e) { return null; } },
   write(role, d) { memo.write("bt." + role, JSON.stringify({ id: d.id, name: d.name || "" })); },
@@ -278,7 +280,7 @@ const enRunning = { trainer: () => BLE.TR.connection, fc: () => BLE.FC.connectio
 async function connectRole(role) {
   const d = await deviceRemembered(role);
   await launchers[role](d || undefined);
-  if (d && !connect[role]()) { forceChoice[role] = true; info(ROLES[role] + ": the remembered device does not respond. Click again to pick one from the list."); }
+  if (d && !connect[role]()) { forceChoice[role] = true; info(ROLE_NAMES[role] + ": the remembered device does not respond. Click again to pick one from the list."); }
 }
 $("bTrainer").addEventListener("click", () => { if (BLE.TR.connection) return; if (BLE.TR.connect) BLE.disconnectTrainer(); else connectRole("trainer"); });
 $("bFc").addEventListener("click", () => { if (BLE.FC.connection) return; if (BLE.FC.connect) BLE.disconnectFc(); else connectRole("fc"); });
@@ -291,9 +293,9 @@ async function reconnectionAuto() {
   for (const role of ["trainer", "fc", "cad", "click"]) {
     const m = memory.read(role); if (!m || connect[role]() || enRunning[role]()) continue;
     const d = list.find((x) => x.id === m.id);
-    if (!d) { log("Automatic reconnection: " + ROLES[role] + " “" + m.name + "” is no longer authorised, it must be picked again."); continue; }
+    if (!d) { log("Automatic reconnection: " + ROLE_NAMES[role] + " “" + m.name + "” is no longer authorised, it must be picked again."); continue; }
     await launchers[role](d);
-    if (!connect[role]()) log("Automatic reconnection: " + ROLES[role] + " “" + m.name + "” does not respond.");
+    if (!connect[role]()) log("Automatic reconnection: " + ROLE_NAMES[role] + " “" + m.name + "” does not respond.");
   }
   info("");
 }
@@ -304,7 +306,7 @@ function updateDevices() {
     $("o" + ROLES[role]).disabled = !m;
   }
 }
-for (const role of Object.keys(ROLES)) $("o" + ROLES[role]).addEventListener("click", () => { memory.forget(role); delete forceChoice[role]; log(ROLES[role] + ": remembered device forgotten."); updateDevices(); });
+for (const role of Object.keys(ROLES)) $("o" + ROLES[role]).addEventListener("click", () => { memory.forget(role); delete forceChoice[role]; log(ROLE_NAMES[role] + ": remembered device forgotten."); updateDevices(); });
 $("btAuto").checked = memo.read("btAuto", "1") === "1";
 $("btAuto").addEventListener("change", (e) => memo.write("btAuto", e.target.checked ? "1" : "0"));
 if (!(navigator.bluetooth && navigator.bluetooth.getDevices)) $("infoDevices").textContent = "This browser cannot reconnect without asking again: only the name of the last device is remembered.";

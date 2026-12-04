@@ -34,6 +34,9 @@ try { if (localStorage.getItem("micro-rider.settings") === null) localStorage.se
   M.band = dev('HW9 20937', [ svc(0x180d,[M.hr]), svc(0x180f,[mkChar(0x2a19,{read:true},[64])]) ]);
   M.csc = mkChar(0x2a5b,{notify:true}); M.cscFeat = mkChar(0x2a5c,{read:true},[0x02,0x00]);
   M.cad = dev('Wahoo CADENCE', [ svc(0x1816,[M.csc, M.cscFeat]), svc(0x180f,[mkChar(0x2a19,{read:true},[90])]) ]);
+  // Power meter (pedals): Cycling Power service only; the packets may carry crank data (cadence). Separate characteristic from the Hub's.
+  M.pm = mkChar(0x2a63,{notify:true});
+  M.pedals = dev('Assioma DUO', [ svc(0x1818,[M.pm, mkChar(0x2a65,{read:true},[0,0,0,0]), mkChar(0x2a5d,{read:true},[0])]), svc(0x180f,[mkChar(0x2a19,{read:true},[80])]) ]);
   M.cadWheel = dev('Speed sensor', [ svc(0x1816,[M.csc, mkChar(0x2a5c,{read:true},[0x01,0x00])]) ]);
   const ZC = '00000001-19ca-4651-86e5-fa29dcdd09d1', zc = n => `0000000${n}-19ca-4651-86e5-fa29dcdd09d1`;
   window.__cwrites = [];
@@ -43,9 +46,9 @@ try { if (localStorage.getItem("micro-rider.settings") === null) localStorage.se
   M.click = dev('Zwift Click', [ { uuid: ZC, getCharacteristics: async () => [M.ckn, M.ckw], getCharacteristic: async (u) => [M.ckn, M.ckw].find(c => c.uuid === u) } ]);
   M.ckSend = (a, b) => M.emit(M.ckn, [0x37, 0x08, a, 0x10, b]);
   M.emit = (c, bytes) => { c.value = new DataView(Uint8Array.from(bytes).buffer); c.dispatch('characteristicvaluechanged', {target:c}); };
-  const all = () => [M.hub, M.band, M.click, M.cad, M.cadWheel];
+  const all = () => [M.hub, M.band, M.click, M.cad, M.cadWheel, M.pedals];
   const allowed = () => JSON.parse(localStorage.getItem('__auth') || '[]');
   Object.defineProperty(navigator, 'bluetooth', { configurable:true, value:{
-    requestDevice: async (o) => { window.__opts.push(JSON.stringify(o)); const d = window.__next === 'hr' ? M.band : window.__next === 'click' ? M.click : window.__next === 'cad' ? M.cad : window.__next === 'cadroue' ? M.cadWheel : M.hub; localStorage.setItem('__auth', JSON.stringify([...new Set([...allowed(), d.id])])); return d; },
+    requestDevice: async (o) => { window.__opts.push(JSON.stringify(o)); const d = window.__next === 'hr' ? M.band : window.__next === 'click' ? M.click : window.__next === 'cad' ? M.cad : window.__next === 'cadroue' ? M.cadWheel : window.__next === 'pedals' ? M.pedals : M.hub; localStorage.setItem('__auth', JSON.stringify([...new Set([...allowed(), d.id])])); return d; },
     getDevices: localStorage.getItem('__nogd') ? undefined : async () => all().filter(d => allowed().includes(d.id)) } });
 })();

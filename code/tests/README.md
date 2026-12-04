@@ -1,7 +1,7 @@
 # Micro-Rider tests
 
 Automated tests written during development (state as of 2026-10-26, delivery r10).
-- `test_*.js`: Node tests of the core, the .tcx output, the workouts and the CSC decoding (`node test_core.js`).
+- `test_*.js`: Node tests of the core, the .tcx output, the workouts, the CSC decoding and the power meter decoding and smoothing (`node test_core.js`, `node test_power.js`).
 - `e2e_*.py`: end-to-end tests with Playwright (headless Chromium) and a fake Bluetooth (`mock_ble.js`).
 - `halos.py`, `montage.py`, `smoke.py`, `smoothness.py`: visual and smoothness check tools.
 

@@ -37,8 +37,11 @@ const TR = {
   wait: null, file: Promise.resolve(), enVolume: false, sent: null, tSend: 0, tCheck: 0, failures: 0
 };
 const FC = { device: null, connection: false, connect: false, hr: null, last: 0 };
-// Standalone cadence sensor (Garmin, Wahoo, generic: standard Cycling Speed and Cadence service).
-const CAD = { device: null, connection: false, connect: false, prev: null, cad: 0, tEvt: 0 };
+// External power/cadence sensor, one Bluetooth slot for both: a cadence sensor (Garmin, Wahoo: Cycling Speed and Cadence service),
+// or a power meter (pedals, crank: Cycling Power service, which usually carries the cadence too).
+// What it provides (hasPower, hasCadence) is known once connected; it then takes priority over the trainer for those values.
+// (The name CAD dates from when it was only a cadence sensor; it is kept, with the "cad" role of the page.)
+const CAD = { device: null, connection: false, connect: false, prev: null, cad: 0, tEvt: 0, hasPower: false, hasCadence: false, samples: [] };
 
 const describe = (c) => ["read", "write", "writeWithoutResponse", "notify", "indicate"].filter((k) => c.properties[k]).join(", ");
 function errorBle(that, e) {
@@ -82,8 +85,10 @@ function read(now) {
     if (fresh && f.fc > 0) r.fc = f.fc;     // heart rate relayed by the trainer (strap paired with it); a sensor connected directly takes priority below
   }
   if (FC.connect) r.fc = (FC.hr && now - FC.last < 5000) ? FC.hr.fc : 0;
-  // The cadence sensor, when connected, takes priority over the trainer cadence (which takes several turns to detect it).
-  if (CAD.connect) r.cadence = (now - CAD.tEvt < 2500) ? CAD.cad : 0;
+  // The external sensor, when connected, takes priority over the trainer for what it provides: the cadence (which the trainer takes
+  // several turns to detect) and/or the power (smoothed over 3 s, 0 when the sensor is silent). See also onDisconnectionCadence.
+  if (CAD.connect && CAD.hasCadence) r.cadence = (now - CAD.tEvt < 2500) ? CAD.cad : 0;
+  if (CAD.connect && CAD.hasPower) r.power = smoothedPower(CAD.samples, now);
   return r;
 }
 
@@ -305,26 +310,36 @@ async function connectCadence(known) {
   CAD.connection = true; hooks.change();
   try {
     let device = known;
-    if (device) log("Reconnecting to the remembered cadence sensor: " + (device.name || "(unnamed)") + "…");
+    if (device) log("Reconnecting to the remembered power/cadence sensor: " + (device.name || "(unnamed)") + "…");
     else {
-      log("Looking for the cadence sensor…");
+      log("Looking for the power/cadence sensor…");
       device = await navigator.bluetooth.requestDevice({
-        filters: [{ services: [0x1816] }],
-        optionalServices: [0x1816, 0x180f, 0x180a]
+        filters: [{ services: [0x1816] }, { services: [0x1818] }],      // cadence sensor or power meter
+        optionalServices: [0x1816, 0x1818, 0x180f, 0x180a]
       });
     }
-    CAD.device = device; CAD.prev = null; CAD.cad = 0; CAD.tEvt = 0;
+    CAD.device = device; CAD.prev = null; CAD.cad = 0; CAD.tEvt = 0; CAD.samples = []; CAD.hasPower = false; CAD.hasCadence = false;
     device.addEventListener("gattserverdisconnected", onDisconnectionCadence);
     const server = await connectionGatt(device);
-    log("Cadence sensor connected: " + (device.name || "(unnamed)"));
+    log("Power/cadence sensor connected: " + (device.name || "(unnamed)"));
     const c = await inventory(server);
-    if (!c[cannon(0x2a5b)]) throw new Error("no standard speed/cadence measurement");
-    const feat = c[cannon(0x2a5c)];                       // CSC Feature: bit 1 = crank data
-    if (feat) {
-      try { const f = (await feat.readValue()).getUint16(0, true); if (!(f & 0x02)) throw new Error("this sensor only measures wheel speed, not cadence"); }
-      catch (e) { if (/wheel speed/.test(e.message)) throw e; log("⚠ unreadable CSC Feature: " + e.message); }
+    const power = c[cannon(0x2a63)];
+    let csc = c[cannon(0x2a5b)];
+    if (!power && !csc) throw new Error("no standard power or speed/cadence measurement");
+    if (csc) {
+      const feat = c[cannon(0x2a5c)];                      // CSC Feature: bit 1 = crank data
+      if (feat) {
+        try { const f = (await feat.readValue()).getUint16(0, true); if (!(f & 0x02)) throw new Error("this sensor only measures wheel speed, not cadence"); }
+        catch (e) {
+          if (!/wheel speed/.test(e.message)) log("⚠ unreadable CSC Feature: " + e.message);
+          else if (!power) throw e;                        // cadence sensor alone: the wheel-only ones are refused
+          else csc = null;                                 // power meter + speed sensor: only the power part is used
+        }
+      }
     }
-    await subscribe(c[cannon(0x2a5b)], "CSC Measurement", (dv) => {
+    // The cadence comes from the Speed and Cadence service when the device has it, otherwise from the crank data of the power packets.
+    CAD.hasCadence = !!csc; CAD.hasPower = !!power;
+    if (csc) await subscribe(csc, "CSC Measurement", (dv) => {
       try {
         const cur = parseCsc(dv);
         if (cur.turns === undefined) return;
@@ -333,19 +348,33 @@ async function connectCadence(known) {
         if (cad !== undefined) { CAD.cad = cad; CAD.tEvt = performance.now(); }
       } catch (e) { log("⚠ unreadable cadence packet: " + hex(dv)); }
     });
+    if (power) await subscribe(power, "Cycling Power Measurement (sensor)", (dv) => {
+      try {
+        const r = parseCyclingPower(dv), t = performance.now();
+        CAD.samples.push({ t, w: Math.max(0, r.power) });
+        while (CAD.samples.length && t - CAD.samples[0].t > 5000) CAD.samples.shift();
+        if (!csc && r.turns !== undefined) {               // crank data in the power packets: cadence
+          if (!CAD.hasCadence) { CAD.hasCadence = true; log("The power meter also gives the cadence."); hooks.change(); }
+          const cad = cadenceCrank(CAD.prev, r);
+          CAD.prev = { turns: r.turns, time: r.time };
+          if (cad !== undefined) { CAD.cad = cad; CAD.tEvt = t; }
+        }
+      } catch (e) { log("⚠ unreadable power packet: " + hex(dv)); }
+    });
+    log("This sensor provides: " + [CAD.hasPower ? "power" : "", CAD.hasCadence ? "cadence" : (power ? "cadence (if the packets carry it)" : "")].filter(Boolean).join(" + ") + ".");
     CAD.connect = true;
     hooks.remember("cad", device);
   } catch (e) {
-    errorBle("Cadence sensor", e);
+    errorBle("Power/cadence sensor", e);
     if (CAD.device && CAD.device.gatt && CAD.device.gatt.connected) CAD.device.gatt.disconnect();
   }
   CAD.connection = false; hooks.change();
 }
 function onDisconnectionCadence() {
   const was = CAD.connect;
-  CAD.connect = false;
-  log("Cadence sensor disconnected: the trainer cadence takes over.");
-  if (was) info("Cadence sensor disconnected.");
+  CAD.connect = false; CAD.hasPower = false; CAD.hasCadence = false; CAD.samples = [];
+  log("Power/cadence sensor disconnected: the trainer takes over.");
+  if (was) info("Power/cadence sensor disconnected.");
   hooks.change();
 }
 function disconnectCadence() { if (CAD.device && CAD.device.gatt.connected) CAD.device.gatt.disconnect(); }

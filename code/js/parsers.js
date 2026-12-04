@@ -65,6 +65,19 @@ function cadenceCrank(prev, cur) {
   return dTurns / (dTime / 1024) * 60;
 }
 
+// Power of a separate power meter (pedals, crank): mean of the packets of the last 3 s, so that the value is not too jumpy.
+// A sensor silent for 4 s reads 0; between 3 s and 4 s of silence, the last packet is kept (a late packet is not a stop).
+// samples = [{ t: time in ms, w: watts }], oldest first.
+const POWER_WINDOW = 3000, POWER_SILENCE = 4000;
+function smoothedPower(samples, now) {
+  if (!samples.length) return 0;
+  const last = samples[samples.length - 1];
+  if (now - last.t >= POWER_SILENCE) return 0;
+  const recent = samples.filter((s) => now - s.t <= POWER_WINDOW);
+  const list = recent.length ? recent : [last];
+  return list.reduce((sum, s) => sum + s.w, 0) / list.length;
+}
+
 // Heart Rate Measurement (0x2A37).
 function parseHR(dv) {
   const f = dv.getUint8(0);
